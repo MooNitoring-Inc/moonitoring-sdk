@@ -1,8 +1,9 @@
-/** Why a sign-in was refused. No error ever carries a token, a code, a verifier or a secret. */
+/** Why a call was refused. No error ever carries a token, a code, a verifier or a secret. */
 export type AuthErrorCode
   = | 'configuration'
     | 'discovery'
     | 'unreachable'
+    | 'timeout'
     | 'status'
     | 'oauth'
     | 'invalid_response'
@@ -45,4 +46,9 @@ export class MoonitoringAuthError extends Error {
 
 export function fail(code: AuthErrorCode, message: string, oauthError?: string): never {
   throw new MoonitoringAuthError(code, message, oauthError)
+}
+
+/** An OAuth error code as RFC 6749 allows it (printable ASCII, no `"` or `\`), else `undefined`. */
+export function safeOAuthError(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[\x20\x21\x23-\x5B\x5D-\x7E]{1,128}$/.test(value) ? value : undefined
 }

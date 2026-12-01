@@ -1,10 +1,10 @@
-/** The pure parts: environments, return paths, PKCE and the configuration checks. */
+/**
+ * The pure parts the module relies on: environments, return paths and the configuration checks. PKCE, comparisons and
+ * the metadata checks are tested with the core, `@moonitoring/auth`.
+ */
+import { resolveIssuer, safeReturnTo } from '@moonitoring/auth'
 import { describe, expect, it } from 'vitest'
-import { resolveIssuer } from '../src/runtime/server/lib/environment'
 import { createAuthHandlers } from '../src/runtime/server/lib/handlers'
-import { challengeOf, sameValue } from '../src/runtime/server/lib/random'
-import { safeReturnTo } from '../src/runtime/server/lib/returnTo'
-import { checkMetadata } from '../src/runtime/server/lib/discovery'
 
 describe('environments', () => {
   it('uses production unless stage is named', () => {
@@ -38,29 +38,8 @@ describe('return paths', () => {
   )
 })
 
-describe('PKCE and comparisons', () => {
-  it('computes the challenge of RFC 7636, appendix B', () => {
-    expect(challengeOf('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk')).toBe('E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM')
-  })
-
-  it('compares whole values', () => {
-    expect(sameValue('abc', 'abc')).toBe(true)
-    expect(sameValue('abc', 'abd')).toBe(false)
-    expect(sameValue('abc', 'abcd')).toBe(false)
-  })
-})
-
 describe('configuration', () => {
   it('refuses a short session password', () => {
     expect(() => createAuthHandlers({ clientId: 'a', redirectUri: 'https://a/cb', sessionPassword: 'short' })).toThrow()
-  })
-
-  it('refuses plain http endpoints of a remote issuer', () => {
-    const document = {
-      issuer: 'https://id.example',
-      authorization_endpoint: 'https://id.example/authorize',
-      token_endpoint: 'http://id.example/token',
-    }
-    expect(() => checkMetadata(document, 'https://id.example')).toThrow()
   })
 })

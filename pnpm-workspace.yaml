@@ -1,4 +1,5 @@
 packages:
+  - repo/package-auth-ts
   - repo/package-auth-nuxt
 
 allowBuilds:
@@ -6,3 +7,5 @@ allowBuilds:
   '@parcel/watcher': true
   esbuild: true
   vue-demi: true
+  # workerd, the Workers runtime of the core's tests, fetches its binary.
+  workerd: true

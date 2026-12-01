@@ -9,7 +9,7 @@ Report it privately, in either way:
 
 Tell us:
 
-- which package and version (`moonitoring-auth` for Rust or Python, `@moonitoring/auth-nuxt`);
+- which package and version (`moonitoring-auth` for Rust or Python, `@moonitoring/auth`, `@moonitoring/auth-nuxt`);
 - what an attacker can do, and the steps or code that show it;
 - whether you have seen it exploited.
 
