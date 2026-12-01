@@ -1,0 +1,117 @@
+name: Publish
+
+# Publishes one package from a tag `<package>-vX.Y.Z` on main, such as `package-auth-rs-v0.1.0`, with each registry's
+# trusted publishing: no registry token is stored anywhere. Nothing runs until the repository variable
+# PUBLISH_ENABLED is `true`, which is set once the names are reserved and the trusted publishers configured (README,
+# "Publishing"). Each job also waits for the approval of its protected environment.
+
+on:
+  push:
+    tags:
+      - 'package-auth-rs-v*'
+      - 'package-auth-py-v*'
+      - 'package-auth-nuxt-v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Tag on main, version matches
+    if: vars.PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      package: ${{ steps.tag.outputs.package }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: The tag names a package and the version of its manifest, on a commit of main
+        id: tag
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          package="${tag%-v*}"
+          version="${tag##*-v}"
+          case "$package" in
+            package-auth-rs)   manifest_version=$(grep -m1 '^version = ' repo/package-auth-rs/Cargo.toml | cut -d'"' -f2) ;;
+            package-auth-py)   manifest_version=$(grep -m1 '^version = ' repo/package-auth-py/pyproject.toml | cut -d'"' -f2) ;;
+            package-auth-nuxt) manifest_version=$(node -p "require('./repo/package-auth-nuxt/package.json').version") ;;
+            *) echo "::error::unknown package $package"; exit 1 ;;
+          esac
+          if [ "$version" != "$manifest_version" ]; then
+            echo "::error::the tag says $version, the manifest $manifest_version"
+            exit 1
+          fi
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::the tag is not on main"
+            exit 1
+          fi
+          echo "package=$package" >> "$GITHUB_OUTPUT"
+
+  crates-io:
+    name: crates.io
+    needs: check
+    if: needs.check.outputs.package == 'package-auth-rs'
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo test --all-features
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - run: cargo publish -p moonitoring-auth
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  pypi:
+    name: PyPI
+    needs: check
+    if: needs.check.outputs.package == 'package-auth-py'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync
+      - run: uv run pytest -q
+      - run: uv build --package moonitoring-auth --out-dir dist
+      - run: uv publish --trusted-publishing always dist/*
+
+  npm:
+    name: npm
+    needs: check
+    if: needs.check.outputs.package == 'package-auth-nuxt'
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm build
+      # Trusted publishing needs npm 11.5.1 or later; it signs the package's provenance by itself.
+      - run: npm install -g npm@11
+      - run: npm publish --access public
+        working-directory: repo/package-auth-nuxt

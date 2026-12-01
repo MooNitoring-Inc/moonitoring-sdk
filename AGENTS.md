@@ -14,4 +14,6 @@
 - **Secrets never reach `Debug`, `repr`, logs or error messages.** Rust wraps them in `Secret` (zeroized on drop).
 - **Commits are signed off** (`git commit -s`, DCO). No co-author lines for tools.
 - `LICENSE` and `NOTICE` are copied into the Python and Nuxt packages for their registries: keep the copies identical.
+- **Releases** only from a tag `<package>-vX.Y.Z` on `main` through `publish.yml`; never publish from a computer once
+  the trusted publishers are configured, and never add a registry token to the repository.
 - **Checks before a pull request**: see the README's Development table; CI runs them all.

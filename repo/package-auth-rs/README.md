@@ -10,7 +10,8 @@ moonitoring-auth = { version = "0.1", features = ["native"] }   # a desktop app
 # moonitoring-auth = { version = "0.1", features = ["web"] }    # a web app's server
 ```
 
-Rust 1.88 or later. TLS through rustls.
+Rust 1.88 or later. TLS through rustls. A workspace that also depends on another crate named `moonitoring-auth`
+renames one of them: `moonitoring-sdk-auth = { package = "moonitoring-auth", version = "0.1" }`.
 
 ## A native app
 

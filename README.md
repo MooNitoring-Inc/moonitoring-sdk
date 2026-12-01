@@ -75,7 +75,42 @@ needs. Any other issuer (your own test server) is accepted if it is `https`, or 
 Every test runs against a fake issuer inside the repository, signing with the synthetic keys of [`testdata/`](testdata).
 CI runs the same checks on every pull request ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
-Versions are per package (`<package>-vX.Y.Z` tags); see [CHANGELOG.md](CHANGELOG.md).
+Versions are per package; see [CHANGELOG.md](CHANGELOG.md).
+
+## Publishing
+
+A package is published from a tag `<package>-vX.Y.Z` on a commit of `main`, such as `package-auth-rs-v0.1.0`, by
+[`.github/workflows/publish.yml`](.github/workflows/publish.yml) with each registry's **trusted publishing**: no
+registry token is stored anywhere. The workflow checks that the tag's version is the manifest's, runs the package's
+tests, and waits for the approval of its environment.
+
+**Before the first release**, an owner of the MooNitoring accounts does this once:
+
+1. **Reserve the names**, from the company's accounts with two-factor authentication:
+    - crates.io: publish `moonitoring-auth` once by hand (crates.io has no reservation; the first publish creates the
+      crate), then add the company's GitHub team as owner;
+    - PyPI: create a **pending publisher** for the project `moonitoring-auth` (Account settings › Publishing), which
+      reserves the name until the first publish;
+    - npm: create the organization **`moonitoring`**, which owns the scope `@moonitoring`.
+2. **Configure the trusted publisher** of each registry: repository `MooNitoring-Inc/moonitoring-sdk`, workflow
+   `publish.yml`, and the environment of the table below.
+    - crates.io: the crate's Settings › Trusted Publishing;
+    - PyPI: the pending publisher of step 1;
+    - npm: the package's Settings › Trusted Publisher (the package exists after its first publish; publish 0.1.0
+      once by hand from the organization, then switch to the workflow).
+3. **Create the environments** in the repository's Settings › Environments, each with required reviewers and
+   deployment limited to tags `package-auth-*-v*`:
+
+    | Environment | Registry |
+    | --- | --- |
+    | `crates-io` | crates.io |
+    | `pypi` | PyPI |
+    | `npm` | npm |
+
+4. **Turn the workflow on**: the repository variable `PUBLISH_ENABLED` = `true` (Settings › Secrets and variables ›
+   Actions › Variables). Until then a tag publishes nothing.
+
+npm signs the package's provenance only for a public repository: publish after the repository is made public.
 
 ## Licence
 
