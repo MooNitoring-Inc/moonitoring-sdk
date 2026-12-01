@@ -1,0 +1,8 @@
+packages:
+  - repo/package-auth-nuxt
+
+allowBuilds:
+  # The bundlers of Nuxt's build fetch their native binary.
+  '@parcel/watcher': true
+  esbuild: true
+  vue-demi: true

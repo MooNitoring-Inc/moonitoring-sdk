@@ -1,0 +1,22 @@
+{
+  "name": "moonitoring-sdk",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.17.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "typecheck": "pnpm --filter @moonitoring/auth-nuxt typecheck",
+    "test": "pnpm --filter @moonitoring/auth-nuxt test",
+    "build": "pnpm --filter @moonitoring/auth-nuxt build",
+    "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm build"
+  },
+  "devDependencies": {
+    "@nuxt/eslint-config": "^1.17.0",
+    "eslint": "^10.14.0",
+    "typescript": "^6.0.3"
+  }
+}
