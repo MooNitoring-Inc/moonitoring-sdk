@@ -1,7 +1,7 @@
 # Trademarks
 
 The code in this repository is licensed under the [Apache License 2.0](LICENSE). **The licence covers the code only.**
-"MooNitoring", the MooNitoring logo and the names of MooNitoring products are trademarks of MooNitoring Inc. and are
+"MooNitoring", the MooNitoring logo and the names of MooNitoring products are trademarks of MooNitoring, Inc. and are
 not licensed to you (Apache License 2.0, section 6).
 
 You may:

@@ -8,7 +8,7 @@ rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/MooNitoring-Inc/moonitoring-sdk"
 homepage = "https://github.com/MooNitoring-Inc/moonitoring-sdk"
-authors = ["MooNitoring Inc."]
+authors = ["MooNitoring, Inc."]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
