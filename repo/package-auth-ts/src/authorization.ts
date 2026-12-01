@@ -1,6 +1,7 @@
-import type { ProviderMetadata } from './discovery'
-import { fail } from './errors'
-import { challengeOf, randomValue, sameValue } from './random'
+import * as oauth from 'oauth4webapi'
+import { sameValue } from './compare.ts'
+import type { ProviderMetadata } from './discovery.ts'
+import { fail, safeOAuthError } from './errors.ts'
 
 const RESERVED = new Set([
   'response_type',
@@ -14,7 +15,11 @@ const RESERVED = new Set([
   'client_secret',
 ])
 
-/** What the callback of one sign-in needs. Kept only in a sealed, HttpOnly cookie of this browser. */
+/**
+ * What the callback of one sign-in needs: keep it on your server for this browser only, such as in a sealed,
+ * HttpOnly cookie or under a random id in your store, for about ten minutes. It holds the PKCE verifier: never send
+ * it to the page.
+ */
 export interface PendingAuthorization {
   state: string
   nonce?: string
@@ -32,13 +37,16 @@ export interface AuthorizationOptions {
 }
 
 /** The address to send the browser to, with PKCE `S256`, a fresh `state` and, with `openid`, a fresh `nonce`. */
-export function authorizationRequest(metadata: ProviderMetadata, options: AuthorizationOptions): { url: string, pending: PendingAuthorization } {
+export async function authorizationRequest(
+  metadata: ProviderMetadata,
+  options: AuthorizationOptions,
+): Promise<{ url: string, pending: PendingAuthorization }> {
   for (const name of Object.keys(options.params ?? {})) {
-    if (RESERVED.has(name)) fail('configuration', `the parameter ${name} is set by the module itself`)
+    if (RESERVED.has(name)) fail('configuration', `the parameter ${name} is set by the client itself`)
   }
-  const verifier = randomValue()
-  const state = randomValue()
-  const nonce = options.scopes.includes('openid') ? randomValue() : undefined
+  const verifier = oauth.generateRandomCodeVerifier()
+  const state = oauth.generateRandomState()
+  const nonce = options.scopes.includes('openid') ? oauth.generateRandomNonce() : undefined
   const url = new URL(metadata.authorization_endpoint)
   const query = url.searchParams
   query.append('response_type', 'code')
@@ -46,7 +54,7 @@ export function authorizationRequest(metadata: ProviderMetadata, options: Author
   query.append('redirect_uri', options.redirectUri)
   query.append('scope', options.scopes.join(' '))
   query.append('state', state)
-  query.append('code_challenge', challengeOf(verifier))
+  query.append('code_challenge', await oauth.calculatePKCECodeChallenge(verifier))
   query.append('code_challenge_method', 'S256')
   if (nonce) query.append('nonce', nonce)
   if (options.prompt) query.append('prompt', options.prompt)
@@ -56,10 +64,16 @@ export function authorizationRequest(metadata: ProviderMetadata, options: Author
 }
 
 /**
- * The code of a good answer: the `state` sent (constant time), the issuer's `iss` (required when the issuer announces
- * it, RFC 9207), no `error`, and a `code`. A parameter sent twice is refused.
+ * Checks the answer at the callback: no parameter twice, the `state` sent (constant time), the issuer's `iss`
+ * (required when the issuer announces it, RFC 9207), no `error`, and a `code`. `oauth4webapi` checks it again and
+ * gives the parameters its code exchange takes.
  */
-export function checkCallback(pending: PendingAuthorization, query: URLSearchParams, metadata: ProviderMetadata): string {
+export function checkCallback(
+  pending: PendingAuthorization,
+  query: URLSearchParams,
+  metadata: ProviderMetadata,
+  client: oauth.Client,
+): URLSearchParams {
   const names = [...query.keys()]
   if (new Set(names).size !== names.length) fail('duplicate_parameter', 'the answer repeats a parameter')
   const state = query.get('state')
@@ -73,10 +87,14 @@ export function checkCallback(pending: PendingAuthorization, query: URLSearchPar
   const error = query.get('error')
   if (error !== null) {
     if (error === 'access_denied') fail('access_denied', 'the person declined the sign-in')
-    const code = /^[\x20\x21\x23-\x5B\x5D-\x7E]{1,128}$/.test(error) ? error : 'invalid_error_code'
+    const code = safeOAuthError(error) ?? 'invalid_error_code'
     fail('oauth', `the authorization server refused the sign-in: ${code}`, code)
   }
-  const code = query.get('code')
-  if (!code) fail('missing_code', 'the answer carries no code')
-  return code
+  if (!query.get('code')) fail('missing_code', 'the answer carries no code')
+  try {
+    return oauth.validateAuthResponse(metadata, client, query, pending.state)
+  }
+  catch {
+    fail('invalid_response', 'the answer at the callback was refused')
+  }
 }

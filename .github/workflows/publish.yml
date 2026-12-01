@@ -10,6 +10,7 @@ on:
     tags:
       - 'package-auth-rs-v*'
       - 'package-auth-py-v*'
+      - 'package-auth-ts-v*'
       - 'package-auth-nuxt-v*'
 
 permissions:
@@ -43,6 +44,7 @@ jobs:
           case "$package" in
             package-auth-rs)   manifest_version=$(grep -m1 '^version = ' repo/package-auth-rs/Cargo.toml | cut -d'"' -f2) ;;
             package-auth-py)   manifest_version=$(grep -m1 '^version = ' repo/package-auth-py/pyproject.toml | cut -d'"' -f2) ;;
+            package-auth-ts)   manifest_version=$(node -p "require('./repo/package-auth-ts/package.json').version") ;;
             package-auth-nuxt) manifest_version=$(node -p "require('./repo/package-auth-nuxt/package.json').version") ;;
             *) echo "::error::unknown package $package"; exit 1 ;;
           esac
@@ -95,7 +97,7 @@ jobs:
   npm:
     name: npm
     needs: check
-    if: needs.check.outputs.package == 'package-auth-nuxt'
+    if: needs.check.outputs.package == 'package-auth-ts' || needs.check.outputs.package == 'package-auth-nuxt'
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -113,5 +115,10 @@ jobs:
       - run: pnpm build
       # Trusted publishing needs npm 11.5.1 or later; it signs the package's provenance by itself.
       - run: npm install -g npm@11
-      - run: npm publish --access public
-        working-directory: repo/package-auth-nuxt
+      # pnpm packs, so the `workspace:` range of @moonitoring/auth in the Nuxt module becomes its version; npm
+      # publishes the tarball with trusted publishing. The core is published before the module that depends on it.
+      - name: Pack with pnpm, publish with npm
+        working-directory: repo/${{ needs.check.outputs.package }}
+        run: |
+          pnpm pack --pack-destination "$RUNNER_TEMP/npm"
+          npm publish "$RUNNER_TEMP"/npm/*.tgz --access public

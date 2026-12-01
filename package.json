@@ -9,9 +9,10 @@
   "scripts": {
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
-    "typecheck": "pnpm --filter @moonitoring/auth-nuxt typecheck",
-    "test": "pnpm --filter @moonitoring/auth-nuxt test",
-    "build": "pnpm --filter @moonitoring/auth-nuxt build",
+    "build:core": "pnpm --filter @moonitoring/auth build",
+    "typecheck": "pnpm build:core && pnpm -r typecheck",
+    "test": "pnpm build:core && pnpm -r test",
+    "build": "pnpm -r build",
     "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm build"
   },
   "devDependencies": {

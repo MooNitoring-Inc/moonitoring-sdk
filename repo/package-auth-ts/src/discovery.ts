@@ -1,43 +1,39 @@
-import { isLoopback } from './environment'
-import { fail, MoonitoringAuthError } from './errors'
-import { callJson, type Fetch } from './http'
+import * as oauth from 'oauth4webapi'
+import { isLoopback } from './environment.ts'
+import { fail } from './errors.ts'
+import { fromOAuth } from './oauthErrors.ts'
 
-/** The issuer's metadata, with what this module uses. */
-export interface ProviderMetadata {
+/** The issuer's metadata, with what this package uses. */
+export interface ProviderMetadata extends oauth.AuthorizationServer {
   issuer: string
   authorization_endpoint: string
   token_endpoint: string
-  revocation_endpoint?: string
-  userinfo_endpoint?: string
-  jwks_uri?: string
-  end_session_endpoint?: string
-  code_challenge_methods_supported?: string[]
-  token_endpoint_auth_methods_supported?: string[]
-  id_token_signing_alg_values_supported?: string[]
-  authorization_response_iss_parameter_supported?: boolean
-}
-
-function wellKnown(issuer: string, suffix: string, insert: boolean): string {
-  const url = new URL(issuer)
-  const path = url.pathname.replace(/\/+$/, '')
-  url.pathname = insert ? `${suffix}${path}` : `${path}${suffix}`
-  return url.toString()
 }
 
 /**
  * Reads the issuer's metadata (`/.well-known/openid-configuration`, else the OAuth 2.0 one) and checks that it names
  * `issuer` exactly, supports PKCE `S256` and names only https endpoints (or loopback ones for a loopback issuer).
  */
-export async function discover(fetcher: Fetch, issuer: string, headers: Record<string, string> = {}): Promise<ProviderMetadata> {
-  let document: Record<string, unknown>
+export async function discover(issuer: string, options: oauth.DiscoveryRequestOptions): Promise<ProviderMetadata> {
+  const url = new URL(issuer)
+  let response: Response
   try {
-    document = await callJson(fetcher, 'discovery', wellKnown(issuer, '/.well-known/openid-configuration', false), { headers })
+    response = await oauth.discoveryRequest(url, { ...options, algorithm: 'oidc' })
+    if (response.status === 404) response = await oauth.discoveryRequest(url, { ...options, algorithm: 'oauth2' })
   }
   catch (error) {
-    if (!(error instanceof MoonitoringAuthError) || error.code !== 'status' || error.status !== 404) throw error
-    document = await callJson(fetcher, 'discovery', wellKnown(issuer, '/.well-known/oauth-authorization-server', true), { headers })
+    throw fromOAuth(error, 'discovery')
   }
-  return checkMetadata(document, issuer)
+  let document: oauth.AuthorizationServer
+  try {
+    document = await oauth.processDiscoveryResponse(url, response)
+  }
+  catch (error) {
+    const refusal = fromOAuth(error, 'discovery')
+    if (refusal.code === 'status') throw refusal
+    fail('discovery', 'the issuer\'s metadata was refused')
+  }
+  return checkMetadata(document as unknown as Record<string, unknown>, issuer)
 }
 
 export function checkMetadata(document: Record<string, unknown>, issuer: string): ProviderMetadata {

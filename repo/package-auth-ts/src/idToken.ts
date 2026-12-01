@@ -1,7 +1,7 @@
-import { createRemoteJWKSet, decodeProtectedHeader, errors, jwtVerify, type JWTPayload } from 'jose'
-import type { ProviderMetadata } from './discovery'
-import { fail, MoonitoringAuthError } from './errors'
-import { sameValue } from './random'
+import { decodeProtectedHeader, errors, jwtVerify, type JWTPayload, type JWTVerifyGetKey } from 'jose'
+import { sameValue } from './compare.ts'
+import type { ProviderMetadata } from './discovery.ts'
+import { fail, MoonitoringAuthError } from './errors.ts'
 
 /** Accepted when the issuer names none: never `none`, never a shared secret. */
 const DEFAULT_ALGORITHMS = ['ES256', 'RS256', 'EdDSA']
@@ -25,22 +25,20 @@ export interface Expected {
   clientId: string
   /** The sign-in's `nonce`; absent for a token from a refresh. */
   nonce?: string
-  clockSkew: number
+  /** Seconds the clocks may disagree on `exp`, `nbf` and `iat`. */
+  clockTolerance: number
 }
 
-/** The issuer's keys, fetched when needed and kept ten minutes; an unknown key is looked for at most every 30 s. */
-export function remoteKeys(metadata: ProviderMetadata, headers: Record<string, string>): ReturnType<typeof createRemoteJWKSet> {
-  if (!metadata.jwks_uri) fail('discovery', 'the issuer publishes no jwks_uri')
-  return createRemoteJWKSet(new URL(metadata.jwks_uri), { cacheMaxAge: 600_000, cooldownDuration: 30_000, headers })
-}
-
-/** Verifies the signature with the issuer's keys, then `iss`, `aud`, `azp`, `exp`, `nbf`, `iat` and `nonce`. */
+/**
+ * Verifies the signature with the issuer's keys (an asymmetric algorithm the issuer announces), then `iss`, `aud`,
+ * `azp`, `exp`, `nbf`, `iat` and `nonce`. Returns the claims and the algorithm that signed them.
+ */
 export async function verifyIdToken(
   token: string,
   metadata: ProviderMetadata,
-  keys: Parameters<typeof jwtVerify>[1],
+  keys: JWTVerifyGetKey,
   expected: Expected,
-): Promise<IdTokenClaims> {
+): Promise<{ claims: IdTokenClaims, alg: string }> {
   const announced = metadata.id_token_signing_alg_values_supported ?? []
   const algorithms = (announced.length > 0 ? announced : DEFAULT_ALGORITHMS).filter(alg => ASYMMETRIC.has(alg))
   let alg: unknown
@@ -55,11 +53,11 @@ export async function verifyIdToken(
   }
   let payload: JWTPayload
   try {
-    ({ payload } = await jwtVerify(token, keys as Parameters<typeof jwtVerify>[1] & CryptoKey, {
+    ({ payload } = await jwtVerify(token, keys, {
       issuer: metadata.issuer,
       audience: expected.clientId,
       algorithms,
-      clockTolerance: expected.clockSkew,
+      clockTolerance: expected.clockTolerance,
       requiredClaims: ['iss', 'aud', 'exp', 'iat', 'sub'],
     }))
   }
@@ -75,7 +73,7 @@ export async function verifyIdToken(
     if (typeof claims.nonce !== 'string') fail('id_token_missing_nonce', 'the ID token carries no nonce')
     if (!sameValue(claims.nonce, expected.nonce)) fail('id_token_nonce', 'the ID token\'s nonce is not the one sent')
   }
-  return claims
+  return { claims, alg }
 }
 
 function refusal(error: unknown): MoonitoringAuthError {
@@ -98,6 +96,12 @@ function refusal(error: unknown): MoonitoringAuthError {
   }
   if (error instanceof errors.JWSSignatureVerificationFailed) {
     return new MoonitoringAuthError('id_token_signature', 'the ID token\'s signature is invalid')
+  }
+  if (error instanceof errors.JWKSTimeout) {
+    return new MoonitoringAuthError('timeout', 'the issuer\'s keys did not arrive in time')
+  }
+  if (error instanceof errors.JWKSInvalid || !(error instanceof errors.JOSEError)) {
+    return new MoonitoringAuthError('invalid_response', 'the issuer\'s keys could not be read')
   }
   return new MoonitoringAuthError('id_token_malformed', 'the ID token is malformed')
 }

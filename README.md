@@ -8,7 +8,8 @@ app learns only what they allow.
 | --- | --- | --- | --- |
 | [`repo/package-auth-rs`](repo/package-auth-rs) | Rust | `cargo add moonitoring-auth` | the client; features `native` (desktop apps) and `web` (servers) |
 | [`repo/package-auth-py`](repo/package-auth-py) | Python | `uv add moonitoring-auth` | the same client, sync and async |
-| [`repo/package-auth-nuxt`](repo/package-auth-nuxt) | Nuxt | `pnpm add @moonitoring/auth-nuxt` | login, callback and logout on the server, `useMoonitoringUser()` |
+| [`repo/package-auth-ts`](repo/package-auth-ts) | TypeScript | `pnpm add @moonitoring/auth` | the client for any runtime with Web standard APIs: Cloudflare Workers, Deno, Bun, Node 20+ |
+| [`repo/package-auth-nuxt`](repo/package-auth-nuxt) | Nuxt | `pnpm add @moonitoring/auth-nuxt` | login, callback and logout on the server, `useMoonitoringUser()`; built on `@moonitoring/auth` |
 
 Every package does the same: **discovery** of the issuer, the **authorization code flow with PKCE `S256`, `state` and
 `nonce`**, the **callback checks** (`state` in constant time, `iss` as RFC 9207 asks), **code exchange, refresh and
@@ -41,6 +42,23 @@ with Client.discover(ClientConfig("my-desktop-app")) as client:
     print(tokens.id_token_claims.subject)
 ```
 
+**TypeScript**, a web app's server on Cloudflare Workers, Deno, Bun or Node (the full Worker, with the cookies, is in
+[its README](repo/package-auth-ts/README.md#a-cloudflare-worker)):
+
+```ts
+import { createMoonitoringClient } from '@moonitoring/auth'
+
+const client = createMoonitoringClient({ clientId: 'my-app', clientSecret, redirectUri: 'https://my-app.example/auth/callback' })
+
+// GET /auth/login: keep `pending` on your server, under a random id in a __Host- cookie
+const { url, pending } = await client.createAuthorizationRequest()
+// GET /auth/callback: checks state and iss, exchanges the code, verifies the ID token
+const tokens = await client.handleCallback(pending, request.url)
+// later
+const renewed = await client.refresh(tokens.refreshToken!)
+await client.revoke(renewed.refreshToken!)
+```
+
 **Nuxt**, a web app:
 
 ```ts
@@ -70,7 +88,7 @@ needs. Any other issuer (your own test server) is accepted if it is `https`, or 
 | --- | --- |
 | Rust | `cargo fmt --all --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-features` |
 | Python | `uv sync`, `uv run ruff format --check`, `uv run ruff check`, `uv run mypy`, `uv run pytest` |
-| Nuxt | `corepack enable`, `pnpm install`, `pnpm check` (lint, type check, tests, build) |
+| TypeScript and Nuxt | `corepack enable`, `pnpm install`, `pnpm check` (lint, type check, tests on Node and in workerd, build) |
 
 Every test runs against a fake issuer inside the repository, signing with the synthetic keys of [`testdata/`](testdata).
 CI runs the same checks on every pull request ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
@@ -91,13 +109,15 @@ tests, and waits for the approval of its environment.
       crate), then add the company's GitHub team as owner;
     - PyPI: create a **pending publisher** for the project `moonitoring-auth` (Account settings › Publishing), which
       reserves the name until the first publish;
-    - npm: create the organization **`moonitoring`**, which owns the scope `@moonitoring`.
+    - npm: create the organization **`moonitoring`**, which owns the scope `@moonitoring` (`@moonitoring/auth` and
+      `@moonitoring/auth-nuxt`).
 2. **Configure the trusted publisher** of each registry: repository `MooNitoring-Inc/moonitoring-sdk`, workflow
    `publish.yml`, and the environment of the table below.
     - crates.io: the crate's Settings › Trusted Publishing;
     - PyPI: the pending publisher of step 1;
-    - npm: the package's Settings › Trusted Publisher (the package exists after its first publish; publish 0.1.0
-      once by hand from the organization, then switch to the workflow).
+    - npm: each package's Settings › Trusted Publisher (a package exists after its first publish; publish 0.1.0
+      once by hand from the organization, then switch to the workflow). `@moonitoring/auth-nuxt` depends on
+      `@moonitoring/auth`: publish the core first.
 3. **Create the environments** in the repository's Settings › Environments, each with required reviewers and
    deployment limited to tags `package-auth-*-v*`:
 
@@ -105,7 +125,7 @@ tests, and waits for the approval of its environment.
     | --- | --- |
     | `crates-io` | crates.io |
     | `pypi` | PyPI |
-    | `npm` | npm |
+    | `npm` | npm (both packages) |
 
 4. **Turn the workflow on**: the repository variable `PUBLISH_ENABLED` = `true` (Settings › Secrets and variables ›
    Actions › Variables). Until then a tag publishes nothing.

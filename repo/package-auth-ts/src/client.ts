@@ -1,0 +1,284 @@
+import { createRemoteJWKSet, customFetch as joseFetch, type JWTVerifyGetKey } from 'jose'
+import * as oauth from 'oauth4webapi'
+import { authorizationRequest, checkCallback, type PendingAuthorization } from './authorization.ts'
+import { discover, type ProviderMetadata } from './discovery.ts'
+import { isLoopback, resolveIssuer, type MoonitoringEnvironment } from './environment.ts'
+import { fail } from './errors.ts'
+import { guardedFetch, type Fetch } from './http.ts'
+import { verifyIdToken, type IdTokenClaims } from './idToken.ts'
+import { fromOAuth } from './oauthErrors.ts'
+
+const DEFAULT_SCOPES = ['openid', 'profile', 'email']
+/** Every answer of `access` comes within ten seconds; a call that hangs must never hold a request longer. */
+const DEFAULT_TIMEOUT_MS = 10_000
+const DEFAULT_CLOCK_TOLERANCE_SECONDS = 60
+const DEFAULT_DISCOVERY_TTL_SECONDS = 3600
+
+/** How a client is set up. Only `clientId` and `redirectUri` are required; the rest has safe defaults. */
+export interface ClientConfig {
+  clientId: string
+  /** The client secret of a confidential client: a web app's server. Without it the client is public. */
+  clientSecret?: string
+  /**
+   * How the secret is sent: HTTP Basic (the default, unless the issuer announces only `client_secret_post`) or in
+   * the form.
+   */
+  clientAuthentication?: 'client_secret_basic' | 'client_secret_post'
+  /** The exact redirect URI registered for the app, such as `https://my-app.example/auth/callback`. */
+  redirectUri: string
+  /** The scopes asked for; `openid profile email` by default. */
+  scopes?: string[]
+  /** `production` (the default) or `stage`. Stage is used only when it is named. */
+  environment?: MoonitoringEnvironment
+  /** Another issuer, such as a test server of your own: https, or http on a loopback address. */
+  issuer?: string
+  /** Headers sent with every call to the issuer, such as the one your access to stage needs. */
+  headers?: Record<string, string>
+  /** The `fetch` to call the issuer with; the runtime's by default. */
+  fetch?: Fetch
+  /** How long one call to the issuer may take, in milliseconds (default 10 000). */
+  timeoutMs?: number
+  /** How far the clocks may disagree on the ID token's times, in seconds (default 60). */
+  clockTolerance?: number
+  /** How long the issuer's metadata is kept, in seconds (default 3600); a failed discovery is retried at once. */
+  discoveryTtl?: number
+}
+
+/** The tokens of a sign-in or a refresh. */
+export interface Tokens {
+  accessToken: string
+  /** A new refresh token; the issuer rotates it on every refresh, so keep the new one. */
+  refreshToken?: string
+  idToken?: string
+  /** Seconds since the epoch. */
+  expiresAt?: number
+  scope?: string
+  /** The verified claims of the ID token, when one was issued. */
+  claims?: IdTokenClaims
+}
+
+export interface AuthorizationRequestOptions {
+  /** `login` asks the person to sign in again, `consent` to allow the app again. */
+  prompt?: string
+  loginHint?: string
+  /** Extra parameters of the authorization request; the ones the client sets itself are refused. */
+  params?: Record<string, string>
+}
+
+/** A client of one issuer: discovery (cached), then sign-ins, refreshes, revocations and userinfo. */
+export interface MoonitoringClient {
+  /** The issuer this client talks to. */
+  readonly issuer: string
+  /** The issuer's metadata, read once and kept for `discoveryTtl` seconds. */
+  discover(): Promise<ProviderMetadata>
+  /** Where to send the browser, and what to keep for the callback (never in the page). */
+  createAuthorizationRequest(options?: AuthorizationRequestOptions): Promise<{ url: string, pending: PendingAuthorization }>
+  /**
+   * The callback: checks `state` and `iss`, exchanges the code with the PKCE verifier (and the secret), verifies the
+   * ID token. `callback` is the URL the browser came back to, or its query.
+   */
+  handleCallback(pending: PendingAuthorization, callback: URL | URLSearchParams | string): Promise<Tokens>
+  /** A new access token. With `expectedSubject`, an ID token about anyone else is refused. */
+  refresh(refreshToken: string, options?: { expectedSubject?: string }): Promise<Tokens>
+  /** Revokes a token: a refresh token ends its whole chain. */
+  revoke(token: string, hint?: 'refresh_token' | 'access_token'): Promise<void>
+  /** The person's claims at `/userinfo`. With `expectedSubject`, an answer about anyone else is refused. */
+  userinfo(accessToken: string, expectedSubject?: string): Promise<Record<string, unknown>>
+}
+
+interface Discovered {
+  metadata: Promise<ProviderMetadata>
+  keys: Promise<JWTVerifyGetKey | undefined>
+  until: number
+}
+
+/** A client of Sign in with MooNitoring, with Web standard APIs only. */
+export function createMoonitoringClient(config: ClientConfig): MoonitoringClient {
+  if (!config.clientId) fail('configuration', 'the client id is required')
+  const issuer = resolveIssuer(config.environment, config.issuer)
+  const scopes = config.scopes ?? DEFAULT_SCOPES
+  const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const clockTolerance = config.clockTolerance ?? DEFAULT_CLOCK_TOLERANCE_SECONDS
+  const ttl = config.discoveryTtl ?? DEFAULT_DISCOVERY_TTL_SECONDS
+  const base: Fetch = config.fetch ?? ((input, init) => globalThis.fetch(input, init))
+  const fetcher = guardedFetch(base, timeoutMs, config.headers ?? {})
+  const options = {
+    [oauth.customFetch]: fetcher,
+    ...(new URL(issuer).protocol === 'http:' && isLoopback(issuer) ? { [oauth.allowInsecureRequests]: true } : {}),
+  }
+  let discovered: Discovered | undefined
+
+  const discovery = (): Discovered => {
+    const now = Date.now() / 1000
+    if (discovered && now < discovered.until) return discovered
+    const metadata = discover(issuer, options)
+    const keys = metadata.then(found => found.jwks_uri
+      ? createRemoteJWKSet(new URL(found.jwks_uri), {
+          cacheMaxAge: 600_000,
+          cooldownDuration: 30_000,
+          timeoutDuration: timeoutMs,
+          [joseFetch]: fetcher as never,
+        })
+      : undefined)
+    const entry: Discovered = { metadata, keys, until: now + ttl }
+    // A failed discovery is asked again on the next call.
+    const forget = () => {
+      if (discovered === entry) discovered = undefined
+    }
+    metadata.catch(forget)
+    keys.catch(forget)
+    discovered = entry
+    return entry
+  }
+
+  const clientOf = (alg?: string): oauth.Client => ({
+    client_id: config.clientId,
+    [oauth.clockTolerance]: clockTolerance,
+    ...(alg ? { id_token_signed_response_alg: alg } : {}),
+  })
+
+  /** The client's credentials: HTTP Basic or the form for a confidential client, `client_id` for a public one. */
+  const authenticationOf = (metadata: ProviderMetadata): oauth.ClientAuth => {
+    if (!config.clientSecret) return oauth.None()
+    const methods = metadata.token_endpoint_auth_methods_supported ?? []
+    const post = config.clientAuthentication === 'client_secret_post'
+      || (config.clientAuthentication === undefined && methods.includes('client_secret_post') && !methods.includes('client_secret_basic'))
+    return post ? oauth.ClientSecretPost(config.clientSecret) : oauth.ClientSecretBasic(config.clientSecret)
+  }
+
+  /**
+   * The answer of the token endpoint: the ID token verified first with `jose` (signature against the issuer's keys,
+   * then the claims), then the whole answer checked by `oauth4webapi`.
+   */
+  const tokensOf = async (
+    response: Response,
+    kind: 'code' | 'refresh',
+    expected: { nonce?: string, requireIdToken: boolean, subject?: string },
+  ): Promise<Tokens> => {
+    const metadata = await discovery().metadata
+    let verified: { claims: IdTokenClaims, alg: string } | undefined
+    if (response.ok) {
+      let document: unknown
+      try {
+        document = await response.clone().json()
+      }
+      catch {
+        fail('invalid_response', 'the token endpoint did not answer JSON')
+      }
+      const idToken = (document as { id_token?: unknown } | null)?.id_token
+      if (typeof idToken === 'string') {
+        const keys = await discovery().keys
+        if (!keys) fail('discovery', 'the issuer publishes no jwks_uri')
+        verified = await verifyIdToken(idToken, metadata, keys, { clientId: config.clientId, nonce: expected.nonce, clockTolerance })
+      }
+      else if (expected.requireIdToken) {
+        fail('id_token_missing', 'no ID token was issued')
+      }
+    }
+    let result: oauth.TokenEndpointResponse
+    try {
+      const client = clientOf(verified?.alg)
+      result = kind === 'code'
+        ? await oauth.processAuthorizationCodeResponse(metadata, client, response, {
+            expectedNonce: expected.nonce ?? oauth.expectNoNonce,
+            requireIdToken: expected.requireIdToken,
+          })
+        : await oauth.processRefreshTokenResponse(metadata, client, response)
+    }
+    catch (error) {
+      throw fromOAuth(error, 'token')
+    }
+    if (verified && expected.subject !== undefined && verified.claims.sub !== expected.subject) {
+      fail('subject_mismatch', 'the ID token is about another subject')
+    }
+    return {
+      accessToken: result.access_token,
+      refreshToken: result.refresh_token,
+      idToken: result.id_token,
+      expiresAt: typeof result.expires_in === 'number' ? Math.floor(Date.now() / 1000) + result.expires_in : undefined,
+      scope: result.scope,
+      claims: verified?.claims,
+    }
+  }
+
+  return {
+    issuer,
+
+    discover: () => discovery().metadata,
+
+    async createAuthorizationRequest(request = {}) {
+      const metadata = await discovery().metadata
+      return authorizationRequest(metadata, { clientId: config.clientId, redirectUri: config.redirectUri, scopes, ...request })
+    },
+
+    async handleCallback(pending, callback) {
+      const metadata = await discovery().metadata
+      const params = checkCallback(pending, queryOf(callback), metadata, clientOf())
+      let response: Response
+      try {
+        response = await oauth.authorizationCodeGrantRequest(
+          metadata, clientOf(), authenticationOf(metadata), params, pending.redirectUri, pending.verifier, options,
+        )
+      }
+      catch (error) {
+        throw fromOAuth(error, 'token')
+      }
+      return tokensOf(response, 'code', { nonce: pending.nonce, requireIdToken: pending.nonce !== undefined })
+    },
+
+    async refresh(refreshToken, refreshOptions = {}) {
+      const metadata = await discovery().metadata
+      let response: Response
+      try {
+        response = await oauth.refreshTokenGrantRequest(metadata, clientOf(), authenticationOf(metadata), refreshToken, options)
+      }
+      catch (error) {
+        throw fromOAuth(error, 'token')
+      }
+      return tokensOf(response, 'refresh', { requireIdToken: false, subject: refreshOptions.expectedSubject })
+    },
+
+    async revoke(token, hint = 'refresh_token') {
+      const metadata = await discovery().metadata
+      if (!metadata.revocation_endpoint) fail('configuration', 'the issuer has no revocation endpoint')
+      try {
+        const response = await oauth.revocationRequest(metadata, clientOf(), authenticationOf(metadata), token, {
+          ...options,
+          additionalParameters: { token_type_hint: hint },
+        })
+        // RFC 7009 answers 200; any 2xx means the token is gone.
+        if (response.status >= 200 && response.status < 300) return
+        await oauth.processRevocationResponse(response)
+        fail('status', `the revocation endpoint answered with status ${response.status}`)
+      }
+      catch (error) {
+        throw fromOAuth(error, 'revocation')
+      }
+    },
+
+    async userinfo(accessToken, expectedSubject) {
+      const metadata = await discovery().metadata
+      if (!metadata.userinfo_endpoint) fail('configuration', 'the issuer has no userinfo endpoint')
+      let info: oauth.UserInfoResponse
+      try {
+        const response = await oauth.userInfoRequest(metadata, clientOf(), accessToken, options)
+        info = await oauth.processUserInfoResponse(metadata, clientOf(), oauth.skipSubjectCheck, response)
+      }
+      catch (error) {
+        throw fromOAuth(error, 'userinfo')
+      }
+      if (expectedSubject !== undefined && info.sub !== expectedSubject) {
+        fail('subject_mismatch', 'the userinfo answer is about another subject')
+      }
+      return info as Record<string, unknown>
+    },
+  }
+}
+
+/** The query of the URL the browser came back to. */
+function queryOf(callback: URL | URLSearchParams | string): URLSearchParams {
+  if (callback instanceof URLSearchParams) return callback
+  if (callback instanceof URL) return callback.searchParams
+  if (/^[a-z][a-z0-9+.-]*:/i.test(callback)) return new URL(callback).searchParams
+  return new URLSearchParams(callback.startsWith('?') ? callback.slice(1) : callback)
+}

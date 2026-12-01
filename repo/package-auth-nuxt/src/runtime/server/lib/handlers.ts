@@ -8,10 +8,8 @@ import {
   useSession,
   type H3Event,
 } from 'h3'
-import type { PendingAuthorization } from './authorization'
+import { MoonitoringAuthError, safeReturnTo, type PendingAuthorization } from '@moonitoring/auth'
 import { createMoonitoringAuth, type AuthConfig, type MoonitoringAuth, type Tokens } from './client'
-import { MoonitoringAuthError } from './errors'
-import { safeReturnTo } from './returnTo'
 import type { MoonitoringUser } from '../../types'
 
 export type { MoonitoringUser } from '../../types'

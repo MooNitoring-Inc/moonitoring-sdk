@@ -77,7 +77,10 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
   const clientOk = (authorization: string | undefined, form: URLSearchParams) => {
     if (authorization?.startsWith('Basic ')) {
       knobs.basicAuthSeen = true
-      return Buffer.from(authorization.slice(6), 'base64').toString() === `${CLIENT_ID}:${CLIENT_SECRET}`
+      // RFC 6749, section 2.3.1: each part is form-encoded before it is joined, so each is decoded here.
+      const [id, secret] = Buffer.from(authorization.slice(6), 'base64').toString().split(':')
+        .map(part => decodeURIComponent(part.replaceAll('+', ' ')))
+      return id === CLIENT_ID && secret === CLIENT_SECRET
     }
     return form.get('client_id') === CLIENT_ID
   }

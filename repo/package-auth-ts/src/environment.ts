@@ -1,4 +1,4 @@
-import { fail } from './errors'
+import { fail } from './errors.ts'
 
 /** A MooNitoring environment. Production is the default; stage is used only when it is named. */
 export type MoonitoringEnvironment = 'production' | 'stage'

@@ -69,9 +69,9 @@ session.
 
 ## Layout
 
-`src/module.ts` registers the routes, the composable and the server utilities. `src/runtime/server/lib/` holds the
-protocol, with no Nuxt dependency: `client.ts` (discovery, tokens, userinfo), `authorization.ts`, `idToken.ts` (with
-`jose`), `handlers.ts` (the routes on h3). `playground/` is a small app that uses the module.
+`src/module.ts` registers the routes, the composable and the server utilities. The protocol is
+[`@moonitoring/auth`](../package-auth-ts), the core for any runtime: `src/runtime/server/lib/client.ts` adapts it,
+`handlers.ts` holds the routes on h3 and the sealed session. `playground/` is a small app that uses the module.
 
 ## Development
 
