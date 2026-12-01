@@ -1,0 +1,30 @@
+# Rust
+/target/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+*.egg-info/
+
+# Node and Nuxt
+node_modules/
+.nuxt/
+.output/
+.data/
+coverage/
+
+# Editors
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+
+# Local settings and secrets never enter the repository
+.env
+.env.*
+!.env.example
