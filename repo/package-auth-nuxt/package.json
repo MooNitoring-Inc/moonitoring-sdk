@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Sign in with MooNitoring for Nuxt: login, callback and logout on the server, the session in a sealed HttpOnly cookie, token refresh and useMoonitoringUser().",
   "license": "Apache-2.0",
-  "author": "MooNitoring Inc.",
+  "author": "MooNitoring, Inc.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/MooNitoring-Inc/moonitoring-sdk.git",

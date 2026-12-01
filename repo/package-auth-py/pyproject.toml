@@ -5,7 +5,7 @@ description = "Sign in with MooNitoring: an OAuth 2.1 and OpenID Connect client 
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
-authors = [{ name = "MooNitoring Inc." }]
+authors = [{ name = "MooNitoring, Inc." }]
 requires-python = ">=3.10"
 keywords = ["moonitoring", "oauth", "openid-connect", "pkce", "sign-in"]
 classifiers = [
