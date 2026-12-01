@@ -1,0 +1,42 @@
+[project]
+name = "moonitoring-sdk"
+version = "0.0.0"
+description = "Workspace root of the Python packages of moonitoring-sdk."
+requires-python = ">=3.10"
+dependencies = ["moonitoring-auth"]
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = ["repo/package-auth-py"]
+
+[tool.uv.sources]
+moonitoring-auth = { workspace = true }
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.8", "mypy>=1.13"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests hold synthetic credentials of the fake issuer.
+"repo/*/tests/**" = ["S105", "S106"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["moonitoring_auth", "conftest"]
+
+[tool.pytest.ini_options]
+testpaths = ["repo/package-auth-py/tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.mypy]
+strict = true
+files = ["repo/package-auth-py/src"]

@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["repo/package-auth-rs"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/MooNitoring-Inc/moonitoring-sdk"
+homepage = "https://github.com/MooNitoring-Inc/moonitoring-sdk"
+authors = ["MooNitoring Inc."]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

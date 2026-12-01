@@ -2,8 +2,12 @@
 
 **Please do not report a vulnerability in a public issue, pull request or discussion.**
 
-Report it privately through GitHub: open the **Security** tab of this repository and choose **Report a
-vulnerability**. Tell us:
+Report it privately, in either way:
+
+- through GitHub: open the **Security** tab of this repository and choose **Report a vulnerability**;
+- by e-mail to [security@moonitoring.com](mailto:security@moonitoring.com).
+
+Tell us:
 
 - which package and version (`moonitoring-auth` for Rust or Python, `@moonitoring/auth-nuxt`);
 - what an attacker can do, and the steps or code that show it;

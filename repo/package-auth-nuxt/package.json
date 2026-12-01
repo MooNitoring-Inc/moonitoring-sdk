@@ -1,0 +1,46 @@
+{
+  "name": "@moonitoring/auth-nuxt",
+  "version": "0.1.0",
+  "description": "Sign in with MooNitoring for Nuxt: login, callback and logout on the server, the session in a sealed HttpOnly cookie, token refresh and useMoonitoringUser().",
+  "license": "Apache-2.0",
+  "author": "MooNitoring Inc.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MooNitoring-Inc/moonitoring-sdk.git",
+    "directory": "repo/package-auth-nuxt"
+  },
+  "keywords": ["moonitoring", "nuxt", "nuxt-module", "oauth", "openid-connect", "pkce"],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/types.d.mts",
+      "import": "./dist/module.mjs"
+    }
+  },
+  "main": "./dist/module.mjs",
+  "files": ["dist", "LICENSE", "NOTICE"],
+  "sideEffects": false,
+  "scripts": {
+    "build": "nuxt-module-build prepare && nuxt-module-build build",
+    "prepare:types": "nuxt-module-build prepare",
+    "typecheck": "nuxt-module-build prepare && vue-tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "dev:playground": "nuxi dev playground",
+    "build:playground": "nuxi build playground"
+  },
+  "dependencies": {
+    "@nuxt/kit": "^4.2.0",
+    "defu": "^6.1.4",
+    "h3": "^1.15.4",
+    "jose": "^6.1.0"
+  },
+  "devDependencies": {
+    "@nuxt/module-builder": "^1.0.2",
+    "@nuxt/schema": "^4.2.0",
+    "@types/node": "^24.10.0",
+    "nuxt": "^4.2.0",
+    "typescript": "^6.0.3",
+    "vitest": "^4.0.0",
+    "vue-tsc": "^3.1.0"
+  }
+}
