@@ -17,9 +17,6 @@
   "editor.codeActionsOnSave": {
     "source.fixAll.eslint": "explicit"
   },
-  "[slint]": {
-    "editor.formatOnSave": false
-  },
   "[markdown]": {
     "files.trimTrailingWhitespace": false
   }
