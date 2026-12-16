@@ -1,0 +1,21 @@
+{
+  "description": "Header names an application may and may not give, fixed or from its header source (case does not matter). The `refused` ones are set by the client itself, or would let a header source take over the request: every package refuses them with a configuration error that names Proxy-Authorization, the header a gate's credential goes in. A source header with the name of a fixed one replaces it.",
+  "refused": [
+    "Authorization",
+    "authorization",
+    "AUTHORIZATION",
+    "Host",
+    "host",
+    "Content-Length",
+    "content-length",
+    "Content-Type",
+    "content-type"
+  ],
+  "accepted": [
+    "Proxy-Authorization",
+    "proxy-authorization",
+    "X-Serverless-Authorization",
+    "x-gate",
+    "Accept-Language"
+  ]
+}
