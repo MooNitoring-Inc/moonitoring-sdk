@@ -1,5 +1,5 @@
 {
-  "description": "Access tokens of a sign-in that has no ID token (an app that asks for Organization access only), and of a Log in as session. Each package's fake issuer signs `claims` with testdata/issuer-es256.pem (kid issuer-key), after replacing \"$issuer\" with its issuer, \"$client_id\" with the test app's client id and \"$now+N\" / \"$now-N\" with the time; a member set to null is left out. `active_organization` is the token answer's (null: absent). `signed_by` \"other\" signs with testdata/other-es256.pem, `opaque` sends the text as it is, not a JWT. `expect` is `subject` (the sign-in has this subject), `invalid` (refused as a token that is not valid) or `unverified` (no subject: not a JWT, so not this issuer's to read).",
+  "description": "Access tokens of a sign-in that has no ID token (an app that asks for Organization access only), and of a Log in as session. Each package's fake issuer signs `claims` with testdata/issuer-es256.pem (kid issuer-key), after replacing \"$issuer\" with its issuer, \"$client_id\" with the test app's client id and \"$now+N\" / \"$now-N\" with the time; a member set to null is left out, and one set to \"$null\" is written as JSON null. `active_organization` is the token answer's (null: absent). `signed_by` \"other\" signs with testdata/other-es256.pem, `opaque` sends the text as it is, not a JWT. `expect` is `subject` (the sign-in has this subject), `invalid` (refused as a token that is not valid) or `unverified` (no subject: not a JWT, so not this issuer's to read). Every case runs at the sign-in, at a refresh and at a switch of Organization, with the same `expect`. A member is \"present\" when its name is in the token, whatever its value: `null` is not absence. `act_as_cases` are the tokens of a Log in as session (\"$session\" is the session launched; the answer's `act_as.session` is always it), with `expect` `act_as` (accepted, with `actor`) or `invalid`.",
   "base": {
     "iss": "$issuer",
     "sub": "person-1",
@@ -150,6 +150,166 @@
       "opaque": "an-opaque-token",
       "active_organization": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
       "expect": "unverified"
+    },
+    {
+      "name": "a person's token carrying act",
+      "claims": {
+        "act": {
+          "sub": "staff-7"
+        }
+      },
+      "active_organization": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+      "expect": "invalid"
+    },
+    {
+      "name": "a person's token carrying act without sub",
+      "claims": {
+        "act": {}
+      },
+      "active_organization": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+      "expect": "invalid"
+    },
+    {
+      "name": "a person's token carrying sid",
+      "claims": {
+        "sid": "1b4e28ba-2fa1-41d2-883f-0016d3cca427"
+      },
+      "active_organization": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+      "expect": "invalid"
+    },
+    {
+      "name": "a person's token carrying sid null",
+      "claims": {
+        "sid": "$null"
+      },
+      "active_organization": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+      "expect": "invalid"
+    },
+    {
+      "name": "org null is not an absent org",
+      "claims": {
+        "org": "$null"
+      },
+      "active_organization": null,
+      "expect": "invalid"
+    },
+    {
+      "name": "two dots with an empty part is not a JWT",
+      "opaque": "a..c",
+      "active_organization": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+      "expect": "unverified"
+    },
+    {
+      "name": "four parts is not a JWT",
+      "opaque": "a.b.c.d",
+      "active_organization": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+      "expect": "unverified"
+    },
+    {
+      "name": "three parts that are not a token of this issuer",
+      "opaque": "not.a.jwt",
+      "active_organization": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+      "expect": "invalid"
+    }
+  ],
+  "act_as_cases": [
+    {
+      "name": "a Log in as token",
+      "claims": {
+        "act": {
+          "sub": "staff-7"
+        },
+        "sid": "$session"
+      },
+      "active_organization": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+      "expect": "act_as",
+      "actor": "staff-7"
+    },
+    {
+      "name": "a person with no Organization",
+      "claims": {
+        "act": {
+          "sub": "staff-7"
+        },
+        "sid": "$session",
+        "org": null,
+        "cell": null
+      },
+      "active_organization": null,
+      "expect": "act_as",
+      "actor": "staff-7"
+    },
+    {
+      "name": "act without sub",
+      "claims": {
+        "act": {},
+        "sid": "$session"
+      },
+      "active_organization": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+      "expect": "invalid"
+    },
+    {
+      "name": "act with an empty sub",
+      "claims": {
+        "act": {
+          "sub": ""
+        },
+        "sid": "$session"
+      },
+      "active_organization": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+      "expect": "invalid"
+    },
+    {
+      "name": "no act",
+      "claims": {
+        "sid": "$session"
+      },
+      "active_organization": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+      "expect": "invalid"
+    },
+    {
+      "name": "another session",
+      "claims": {
+        "act": {
+          "sub": "staff-7"
+        },
+        "sid": "0c9b8a7d-1111-4a3b-9c2d-1e0f9a8b7c6d"
+      },
+      "active_organization": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+      "expect": "invalid"
+    },
+    {
+      "name": "no sid",
+      "claims": {
+        "act": {
+          "sub": "staff-7"
+        }
+      },
+      "active_organization": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+      "expect": "invalid"
+    },
+    {
+      "name": "org null",
+      "claims": {
+        "act": {
+          "sub": "staff-7"
+        },
+        "sid": "$session",
+        "org": "$null"
+      },
+      "active_organization": null,
+      "expect": "invalid"
+    },
+    {
+      "name": "org without active_organization",
+      "claims": {
+        "act": {
+          "sub": "staff-7"
+        },
+        "sid": "$session"
+      },
+      "active_organization": null,
+      "expect": "invalid"
     }
   ]
 }
