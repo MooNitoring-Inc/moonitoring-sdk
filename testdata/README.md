@@ -11,4 +11,5 @@ What every package must read, accept and refuse the same way; each package has a
 | --- | --- |
 | `refusals.json` | answers of the token and revocation endpoints and the typed error each one is |
 | `organization-ids.json` | the Organization ids accepted (UUIDs) and refused |
+| `access-tokens.json` | the access tokens of a sign-in without an ID token: which give the sign-in its subject, which are refused |
 | `headers.json` | the header names an app may give, fixed or from its header source, and those refused |
