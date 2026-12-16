@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroize;
 
-use crate::{ActAs, ActAsError, Error, IdTokenError, Secret, TokenTypeHint, Tokens};
+use crate::{
+    ActAs, ActAsError, Error, IdTokenError, RotatedRefreshToken, Secret, TokenTypeHint, Tokens,
+};
 
 /// A Log in as session as sealed; its person is the session's subject.
 #[derive(Serialize, Deserialize)]
@@ -129,6 +131,17 @@ impl WebSession {
             active_organization: tokens.active_organization().map(str::to_string),
             ..self.clone()
         })
+    }
+
+    /// The same session after a renewal whose answer could not be verified because the issuer's keys could not be
+    /// fetched ([`Error::KeysUnavailable`] with its refresh token): that refresh token, since the one sent is spent,
+    /// and the access token marked to renew, so that the next request renews again and verifies. Seal it at once.
+    pub fn keep_rotated_refresh_token(&self, rotated: &RotatedRefreshToken) -> Self {
+        Self {
+            refresh_token: Some(rotated.secret().clone()),
+            expires_at: Some(0),
+            ..self.clone()
+        }
     }
 
     /// The same session with `data` of the application, such as the id of this sign-in, kept with the tokens in the

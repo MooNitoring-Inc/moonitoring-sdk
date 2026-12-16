@@ -24,6 +24,7 @@ from .errors import (
     IdTokenError,
     IdTokenReason,
     InvalidResponseError,
+    KeysUnavailableError,
     ListenerError,
     MoonitoringAuthError,
     OAuthError,
@@ -36,7 +37,7 @@ from .errors import (
 from .metadata import ProviderMetadata
 from .native import LoopbackListener, sign_in_with_browser
 from .secret import Secret
-from .tokens import ActAs, IdTokenClaims, Tokens, UserInfo
+from .tokens import ActAs, IdTokenClaims, RotatedRefreshToken, Tokens, UserInfo
 from .web import CookieSealer, WebSession, safe_return_to
 
 __all__ = [
@@ -64,6 +65,7 @@ __all__ = [
     "IdTokenReason",
     "InvalidResponseError",
     "Issuer",
+    "KeysUnavailableError",
     "ListenerError",
     "LoopbackListener",
     "MoonitoringAuthError",
@@ -71,6 +73,7 @@ __all__ = [
     "OAuthErrorKind",
     "PendingAuthorization",
     "ProviderMetadata",
+    "RotatedRefreshToken",
     "Secret",
     "StatusError",
     "TimedOutError",

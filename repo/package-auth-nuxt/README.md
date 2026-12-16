@@ -27,7 +27,7 @@ The secrets come from the environment, never from `nuxt.config`:
 | `NUXT_MOONITORING_AUTH_SESSION_PASSWORD` | at least 32 random characters, the same on every instance; changing it signs everyone out |
 
 Any other option can be set the same way (`NUXT_MOONITORING_AUTH_CLIENT_ID`, `…_REDIRECT_URI`, `…_ENVIRONMENT`,
-`…_ISSUER`, `…_HEADERS` for the header your access to stage needs, `…_ACT_AS_ENDPOINT`, `…_METADATA` as JSON).
+`…_ISSUER`, `…_HEADERS` for the header your access to stage needs, `…_ACT_AS_ENDPOINT`, `…_METADATA` as JSON, `…_KEYS_MAX_AGE` in seconds, 600 by default).
 
 ## In the pages
 
@@ -70,6 +70,18 @@ then `{ sub }` from the access token, verified as this issuer's Organization tok
 refused (400). A renewal or a switch about another person, about nobody, or with an access token that is not valid
 ends the session (401 for a switch). A renewal or switch that makes the session too large for its cookie ends it too,
 with a `configuration` error, rather than a cookie the browser would drop.
+
+## When the keys cannot be fetched
+
+**A failing keys endpoint never signs the person out.** Keys missing or older than `keysMaxAge` are fetched before a
+renewal or a switch; a failure keeps the last good keys and pauses refetching, so an outage costs no waiting. When
+the new tokens cannot be verified for want of keys, the module keeps **only** the refresh token the issuer rotated
+to, marks the access token to renew, and answers the request 503: the next request renews and verifies again. At a
+sign-in it revokes that refresh token, keeps nothing and answers 503, so the person starts again. **Renewals of one
+session run one at a time**: requests that ask while one runs wait for it and share its answer, and for two minutes
+after it a request that still carries the spent refresh token gets the same answer, so neither a burst nor a late
+request ever sends one refresh token twice. This holds within one server instance: keep a browser on one instance
+(session affinity) when there are several.
 
 ## Routes
 

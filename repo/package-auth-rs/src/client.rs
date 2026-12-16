@@ -10,12 +10,12 @@ use crate::authorization::{self, chosen_redirect, chosen_scopes};
 use crate::discovery::safe_endpoint;
 use crate::http::{self, Auth, Http};
 use crate::id_token::{self, Expected};
-use crate::jwks::JwksCache;
+use crate::jwks::{JwksCache, Lookup};
 use crate::tokens::TokenResponse;
 use crate::{
     ActAsError, AuthorizationOptions, AuthorizationRequest, CallbackParams, ClientConfig, Error,
-    IdTokenClaims, IdTokenError, Issuer, PendingAuthorization, ProviderMetadata, Secret, Tokens,
-    UserInfo, callback,
+    IdTokenClaims, IdTokenError, Issuer, PendingAuthorization, ProviderMetadata,
+    RotatedRefreshToken, Secret, Tokens, UserInfo, callback,
 };
 
 /// Which kind of token is revoked (RFC 7009, section 2.1).
@@ -106,7 +106,11 @@ impl Client {
                 Some(url)
             }
         };
-        let keys = JwksCache::new(metadata.jwks_uri().cloned());
+        let keys = JwksCache::new(
+            metadata.jwks_uri().cloned(),
+            config.keys_age(),
+            config.http_timeout(),
+        );
         Ok(Self {
             config,
             metadata,
@@ -173,7 +177,21 @@ impl Client {
             ("redirect_uri", pending.redirect_uri()),
             ("code_verifier", pending.verifier().expose()),
         ];
+        // The keys first: once the code is exchanged, verifying its answer must not depend on the network.
+        self.keys.prepare(&self.http).await?;
         let tokens = self.token_request(&form).await?;
+        let kept = tokens.clone();
+        self.verified_sign_in(pending, tokens)
+            .await
+            .map_err(|error| with_tokens(error, kept))
+    }
+
+    /// The answer to a sign-in's code, verified: the Log in as session, the ID token, else the access token.
+    async fn verified_sign_in(
+        &self,
+        pending: &PendingAuthorization,
+        tokens: Tokens,
+    ) -> Result<Tokens, Error> {
         let tokens = match (pending.act_as_session(), tokens.answered_act_as()) {
             (None, None) => tokens,
             (None, Some(_)) => return Err(ActAsError::Unexpected.into()),
@@ -272,7 +290,17 @@ impl Client {
             ("refresh_token", refresh_token.expose()),
         ];
         form.extend_from_slice(params);
+        // The keys first: the refresh token is rotated by the answer, so verifying it must not depend on the network.
+        self.keys.prepare(&self.http).await?;
         let tokens = self.token_request(&form).await?;
+        let kept = tokens.clone();
+        self.verified_renewal(tokens)
+            .await
+            .map_err(|error| with_tokens(error, kept))
+    }
+
+    /// The answer to a refresh, verified: never a Log in as token, the ID token, else the access token.
+    async fn verified_renewal(&self, tokens: Tokens) -> Result<Tokens, Error> {
         if tokens.answered_act_as().is_some() {
             // A renewal is a person's: a Log in as session has no refresh token.
             return Err(ActAsError::Unexpected.into());
@@ -342,7 +370,14 @@ impl Client {
         id_token: &Secret,
         nonce: Option<&Secret>,
     ) -> Result<IdTokenClaims, Error> {
-        self.verify(id_token, nonce).await
+        self.keys.prepare(&self.http).await?;
+        let expected = Expected {
+            lookup: Lookup::Held {
+                max_stale: self.config.keys_staleness(),
+            },
+            ..self.expected(nonce)
+        };
+        id_token::verify(id_token, &expected, &self.keys, &self.http).await
     }
 
     async fn verify(
@@ -360,6 +395,7 @@ impl Client {
             nonce,
             algorithms: self.metadata.id_token_signing_alg_values_supported(),
             clock_skew: self.config.skew(),
+            lookup: Lookup::Grant,
         }
     }
 
@@ -392,5 +428,23 @@ impl Client {
                 Auth::None
             }
         }
+    }
+}
+
+/// A key fetch that failed after a grant was answered carries that answer's refresh token, already rotated: the only
+/// thing the application must keep.
+fn with_tokens(error: Error, tokens: Tokens) -> Error {
+    match error {
+        Error::KeysUnavailable {
+            detail,
+            refresh_token: None,
+        } => Error::KeysUnavailable {
+            detail,
+            refresh_token: tokens
+                .refresh_token()
+                .cloned()
+                .map(RotatedRefreshToken::new),
+        },
+        other => other,
     }
 }

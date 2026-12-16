@@ -116,7 +116,7 @@ def test_the_header_source_is_called_before_every_call(fake: Fake) -> None:
     assert tokens.refresh_token is not None
     client.revoke(tokens.refresh_token)
     paths = [path for path, _ in fake.gates]
-    assert paths == ["/.well-known/openid-configuration", "/token", "/jwks", "/userinfo", "/revoke"]
+    assert paths == ["/.well-known/openid-configuration", "/jwks", "/token", "/userinfo", "/revoke"]
     assert [gate for _, gate in fake.gates] == [f"gate-{n}" for n in range(1, 6)]
 
 

@@ -80,6 +80,21 @@ impl Http {
         parse(endpoint, &answer)
     }
 
+    /// [`Http::get_json`] that may take at most `timeout`.
+    pub(crate) async fn get_json_within<T: DeserializeOwned>(
+        &self,
+        endpoint: &'static str,
+        url: &Url,
+        auth: Auth<'_>,
+        timeout: Duration,
+    ) -> Result<T, Error> {
+        let request = self
+            .prepare(self.client.get(url.clone()).timeout(timeout), auth)
+            .await?;
+        let answer = send(request, endpoint).await?;
+        parse(endpoint, &answer)
+    }
+
     /// `POST url` with a form.
     pub(crate) async fn post_form(
         &self,

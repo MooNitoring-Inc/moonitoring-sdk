@@ -82,6 +82,8 @@ export default defineNuxtModule<ModuleOptions>({
       // The issuer's metadata given instead of discovered (`NUXT_MOONITORING_AUTH_METADATA` as JSON); empty is none.
       metadata: {} as Record<string, unknown>,
       actAsEndpoint: options.actAsEndpoint ?? '',
+      // How old the issuer's keys may be before a grant fetches them again (`NUXT_MOONITORING_AUTH_KEYS_MAX_AGE`).
+      keysMaxAge: 600,
       secureCookies: !nuxt.options.dev,
       scopes,
     })

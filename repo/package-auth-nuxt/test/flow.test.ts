@@ -7,6 +7,7 @@ import { combineHeaders } from '../src/runtime/server/lib/client'
 import { createAuthHandlers, type AuthHandlers, type HandlerConfig } from '../src/runtime/server/lib/handlers'
 import accessTokens from '../../../testdata/access-tokens.json' with { type: 'json' }
 import headerNames from '../../../testdata/headers.json' with { type: 'json' }
+import keyCache from '../../../testdata/key-cache.json' with { type: 'json' }
 import {
   CLIENT_ID, CLIENT_SECRET, ORGANIZATION, OTHER_ORGANIZATION, SESSION, STAFF, startFakeIssuer, SUBJECT,
   type ActAsMode, type FakeIssuer, type IdTokenMode,
@@ -748,6 +749,166 @@ describe('the size of the session', () => {
     await signIn()
     fake.knobs.accessToken = 'x'.repeat(4000)
     expect((await switchTo(OTHER_ORGANIZATION)).status).toBe(500)
+    expect(await session()).toEqual(SIGNED_OUT)
+  })
+})
+
+describe('the issuer\'s keys', () => {
+  interface Scenario {
+    name: string
+    path?: 'refresh' | 'verify'
+    cache: 'empty' | 'fresh' | 'stale'
+    keys_endpoint: FakeIssuer['knobs']['keysEndpoint']
+    token_key: 'issuer-key' | 'new-key'
+    no_id_token?: boolean
+    times?: number
+    expect: {
+      result: 'verified' | 'keys_unavailable' | 'unknown_key'
+      grant_sent?: boolean
+      refresh_token_in_error?: boolean
+      keys_calls: number
+      keys_calls_after?: number
+    }
+  }
+
+  const calls = (path: string) => fake.knobs.gateSeen.filter(call => call.path === path).length
+
+  /** An Organization token of the test app, signed with `key`. */
+  const organizationToken = (key: 'issuer-key' | 'new-key') => fake.sign(claimsOf(), key === 'new-key' ? 'new-key' : 'issuer')
+
+  // The `verify` scenarios are the call that verifies an ID token the app holds: Rust's and Python's only.
+  const refreshes = (keyCache.scenarios as Scenario[]).filter(scenario => (scenario.path ?? 'refresh') === 'refresh')
+
+  it.each(refreshes.map(scenario => [scenario.name, scenario] as const))('%s', async (_, scenario) => {
+    await restart({ timeoutMs: 300, ...(scenario.cache === 'stale' ? { keysMaxAge: 0 } : {}), ...(scenario.no_id_token ? { scopes: [] } : {}) })
+    if (scenario.no_id_token) {
+      fake.knobs.idToken = 'none'
+      fake.knobs.accessToken = await organizationToken('issuer-key')
+    }
+    let sent = 'refresh-0'
+    if (scenario.cache !== 'empty') {
+      expect((await signIn()).status).toBe(302)
+      sent = `refresh-${fake.knobs.refreshCounter}`
+    }
+    fake.knobs.keysEndpoint = scenario.keys_endpoint
+    fake.knobs.tokenKey = scenario.token_key
+    if (scenario.no_id_token) fake.knobs.accessToken = await organizationToken(scenario.token_key)
+    fake.knobs.gateSeen = []
+    const wanted = scenario.expect
+    let grants = 0
+    for (let time = 0; time < (scenario.times ?? 1); time += 1) {
+      if (time === 1) {
+        expect(calls('/jwks')).toBe(wanted.keys_calls)
+        grants += calls('/token')
+        fake.knobs.gateSeen = []
+      }
+      const refresh = handlers.auth.refresh(sent, { expectedSubject: SUBJECT })
+      if (wanted.result === 'verified') {
+        const tokens = await refresh
+        expect(tokens.subject).toBe(SUBJECT)
+        sent = tokens.refreshToken!
+        continue
+      }
+      const error = await refresh.then(() => undefined, (failure: unknown) => failure as { code: string, rotatedRefreshToken?: string })
+      expect(error?.code).toBe(wanted.result)
+      if (wanted.refresh_token_in_error) {
+        expect(error?.rotatedRefreshToken).toMatch(/^refresh-/)
+        expect(error?.rotatedRefreshToken).not.toBe(sent)
+      }
+      else {
+        expect(error?.rotatedRefreshToken).toBeUndefined()
+      }
+    }
+    expect(grants + calls('/token') > 0).toBe(wanted.grant_sent)
+    expect(calls('/jwks')).toBe((scenario.times ?? 1) > 1 ? wanted.keys_calls_after : wanted.keys_calls)
+  })
+
+  it('sends one grant for renewals that ask at the same time, and all of them get its token', async () => {
+    fake.knobs.expiresIn = 30
+    await signIn()
+    fake.knobs.gateSeen = []
+    const answers = await Promise.all(Array.from({ length: 5 }, () => browse('/api/token')))
+    expect(calls('/token')).toBe(1)
+    for (const answer of answers) expect(await answer.json()).toEqual({ token: 'access-1' })
+  })
+
+  it('shares a finished renewal with a request that arrives late with the spent refresh token', async () => {
+    fake.knobs.expiresIn = 30
+    await signIn()
+    const before = new Map(jar)
+    fake.knobs.gateSeen = []
+    expect(await (await browse('/api/token')).json()).toEqual({ token: 'access-1' })
+    // A request the browser sent before the renewed cookie arrived.
+    jar.clear()
+    for (const [name, value] of before) jar.set(name, value)
+    expect(await (await browse('/api/token')).json()).toEqual({ token: 'access-1' })
+    expect(calls('/token')).toBe(1)
+  })
+
+  it('sends one grant for renewals after a 503, and they share its answer', async () => {
+    await restart({ keysMaxAge: 0 })
+    fake.knobs.expiresIn = 30
+    await signIn()
+    fake.knobs.keysEndpoint = '503'
+    fake.knobs.tokenKey = 'new-key'
+    expect((await browse('/api/token')).status).toBe(503)
+    fake.knobs.keysEndpoint = 'ok'
+    fake.knobs.gateSeen = []
+    const answers = await Promise.all(Array.from({ length: 4 }, () => browse('/api/token')))
+    expect(calls('/token')).toBe(1)
+    for (const answer of answers) expect(await answer.json()).toEqual({ token: 'access-2' })
+  })
+
+  it('answers a renewal whose keys cannot be fetched 503, keeps the rotated refresh token, and renews with it next', async () => {
+    await restart({ keysMaxAge: 0 })
+    fake.knobs.expiresIn = 30
+    await signIn()
+    fake.knobs.keysEndpoint = '503'
+    fake.knobs.tokenKey = 'new-key'
+    const failed = await browse('/api/token')
+    expect(failed.status).toBe(503)
+    expect(await errorCode(failed)).toBe('keys_unavailable')
+    // The issuer rotated to refresh-1 with that answer; the session keeps it, and the old one is never sent again.
+    fake.knobs.keysEndpoint = 'ok'
+    expect(await (await browse('/api/token')).json()).toEqual({ token: 'access-2' })
+    expect(await session()).toMatchObject({ user: { sub: SUBJECT } })
+  })
+
+  it('answers a switch whose keys cannot be fetched 503 and keeps the rotated refresh token', async () => {
+    await restart({ keysMaxAge: 0 })
+    await signIn()
+    fake.knobs.keysEndpoint = '429'
+    fake.knobs.tokenKey = 'new-key'
+    const failed = await switchTo(OTHER_ORGANIZATION)
+    expect(failed.status).toBe(503)
+    fake.knobs.keysEndpoint = 'ok'
+    // Marked to renew: the next request renews with refresh-1, in the Organization of the switch.
+    expect(await (await browse('/api/token')).json()).toEqual({ token: 'access-2' })
+    expect((await session()).activeOrganization).toBe(OTHER_ORGANIZATION)
+  })
+
+  it('answers 503 at a sign-in whose keys cannot be fetched, and keeps nothing', async () => {
+    fake.knobs.keysEndpoint = '503'
+    const callback = await signIn()
+    expect(callback.status).toBe(503)
+    expect(await session()).toEqual(SIGNED_OUT)
+    expect(fake.knobs.gateSeen.some(call => call.path === '/token')).toBe(false)
+  })
+
+  it('revokes the refresh token a sign-in rotated to when its answer cannot be verified, and answers 503', async () => {
+    await restart({ keysMaxAge: 0 })
+    // A first sign-in fills the key cache; then another browser signs in.
+    await signIn()
+    jar.clear()
+    fake.knobs.revoked = []
+    fake.knobs.keysEndpoint = '503'
+    fake.knobs.tokenKey = 'new-key'
+    // Its exchange is answered, and its ID token's key cannot be fetched.
+    const callback = await signIn()
+    expect(callback.status).toBe(503)
+    expect(await errorCode(callback)).toBe('keys_unavailable')
+    expect(fake.knobs.revoked).toEqual(['refresh-0'])
+    expect(fake.knobs.revocationHints.at(-1)).toBe('refresh_token')
     expect(await session()).toEqual(SIGNED_OUT)
   })
 })

@@ -1,4 +1,7 @@
-/** Why a call was refused. No error ever carries a token, a code, a verifier or a secret. */
+/**
+ * Why a call was refused. No error's message ever carries a token, a code, a verifier or a secret; only the
+ * `rotatedRefreshToken` of a `keys_unavailable` error, which the app must keep (or revoke), holds one.
+ */
 export type AuthErrorCode
   = | 'configuration'
     | 'discovery'
@@ -30,6 +33,7 @@ export type AuthErrorCode
     | 'id_token_missing_claim'
     | 'subject_mismatch'
     | 'access_token_invalid'
+    | 'keys_unavailable'
     | 'act_as_invalid_session'
     | 'act_as_missing'
     | 'act_as_unexpected'
@@ -77,6 +81,13 @@ export interface RefusalDetails {
  * `oauthKind` its normalized kind.
  */
 export class MoonitoringAuthError extends Error {
+  /**
+   * With `keys_unavailable` after a grant was answered: the refresh token the issuer rotated to, the only thing kept
+   * of an answer that could not be verified. The one sent is spent: after a renewal keep this one in the session,
+   * after a sign-in revoke it. Not enumerable, so a logged or serialized error does not show it.
+   */
+  declare readonly rotatedRefreshToken?: string
+
   readonly code: AuthErrorCode
   readonly oauthError?: string
   readonly status?: number
@@ -87,8 +98,18 @@ export class MoonitoringAuthError extends Error {
   readonly organization?: string
   readonly retryAfter?: number
 
-  constructor(code: AuthErrorCode, message: string, oauthError?: string, status?: number, details: RefusalDetails = {}) {
-    super(message)
+  constructor(
+    code: AuthErrorCode,
+    message: string,
+    oauthError?: string,
+    status?: number,
+    details: RefusalDetails = {},
+    extra: { cause?: unknown, rotatedRefreshToken?: string } = {},
+  ) {
+    super(message, extra.cause === undefined ? undefined : { cause: extra.cause })
+    if (extra.rotatedRefreshToken !== undefined) {
+      Object.defineProperty(this, 'rotatedRefreshToken', { value: extra.rotatedRefreshToken, enumerable: false })
+    }
     this.name = 'MoonitoringAuthError'
     this.code = code
     this.oauthError = oauthError

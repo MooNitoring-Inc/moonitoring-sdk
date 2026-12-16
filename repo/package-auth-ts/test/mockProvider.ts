@@ -41,6 +41,13 @@ export interface Knobs {
   revocationStatus: number
   /** Paths that never answer (until the caller gives up). */
   hang: Set<string>
+  /**
+   * How the keys endpoint answers (`/jwks` in `hang` or `down` for a timeout or an unreachable one): `ok_old` (the
+   * default) publishes `issuer-key`, `ok` also `new-key`, `ok_new` only `new-key`, the others answer that status.
+   */
+  keysEndpoint: 'ok' | 'ok_old' | 'ok_new' | '503' | '429' | '401'
+  /** The key that signs the ID tokens of the `good` mode: `issuer-key`, or `new-key`, which `ok` alone publishes. */
+  tokenKey: 'issuer-key' | 'new-key'
   /** Paths whose call fails as if the network were down. */
   down: Set<string>
   /** How the client authenticated at the token endpoint. */
@@ -69,7 +76,7 @@ export interface MockProvider {
   issuer: string
   knobs: Knobs
   /** Signs `claims` as the issuer (`issuer-key`), or with a key it never published. */
-  sign(claims: JWTPayload, signedBy?: 'issuer' | 'other'): Promise<string>
+  sign(claims: JWTPayload, signedBy?: 'issuer' | 'other' | 'new-key'): Promise<string>
   fetch: (input: string, init?: RequestInit) => Promise<Response>
   /** What the issuer's sign-in page does: records the request and gives the query of its redirect. */
   authorize(url: string): string
@@ -94,6 +101,8 @@ export async function createMockProvider(): Promise<MockProvider> {
   const issuerKeys = await generateKeyPair('ES256', { extractable: true })
   const otherKeys = await generateKeyPair('ES256', { extractable: true })
   const publicJwk = { ...(await exportJWK(issuerKeys.publicKey)), kid: 'issuer-key', alg: 'ES256', use: 'sig' }
+  // The issuer's next key: the other key pair, published under its own kid once the issuer rotates.
+  const newJwk = { ...(await exportJWK(otherKeys.publicKey)), kid: 'new-key', alg: 'ES256', use: 'sig' }
   const codes = new Map<string, { challenge: string, nonce?: string, redirect: string, session?: string }>()
   const knobs: Knobs = {
     openidDocument: true,
@@ -104,6 +113,8 @@ export async function createMockProvider(): Promise<MockProvider> {
     refreshCounter: 0,
     revoked: [],
     revocationStatus: 200,
+    keysEndpoint: 'ok_old',
+    tokenKey: 'issuer-key',
     hang: new Set(),
     down: new Set(),
     authSeen: [],
@@ -169,8 +180,9 @@ export async function createMockProvider(): Promise<MockProvider> {
     if (mode === 'shared_secret') {
       return new SignJWT(claims).setProtectedHeader({ alg: 'HS256' }).sign(new TextEncoder().encode(CLIENT_SECRET.repeat(4)))
     }
-    const key: CryptoKey = mode === 'other_key' || mode === 'unknown_key' ? otherKeys.privateKey : issuerKeys.privateKey
-    const kid = mode === 'unknown_key' ? 'unknown-key' : 'issuer-key'
+    const rotated = mode === 'good' && knobs.tokenKey === 'new-key'
+    const key: CryptoKey = mode === 'other_key' || mode === 'unknown_key' || rotated ? otherKeys.privateKey : issuerKeys.privateKey
+    const kid = mode === 'unknown_key' ? 'unknown-key' : rotated ? 'new-key' : 'issuer-key'
     return new SignJWT(claims).setProtectedHeader({ alg: 'ES256', kid }).sign(key)
   }
 
@@ -207,7 +219,10 @@ export async function createMockProvider(): Promise<MockProvider> {
       case '/.well-known/oauth-authorization-server':
         return json(200, metadata())
       case '/jwks':
-        return json(200, { keys: [publicJwk] })
+        if (knobs.keysEndpoint === '401') return json(401, { error: 'invalid_client' })
+        if (knobs.keysEndpoint === '503' || knobs.keysEndpoint === '429') return json(Number(knobs.keysEndpoint), {})
+        if (knobs.keysEndpoint === 'ok_new') return json(200, { keys: [newJwk] })
+        return json(200, { keys: knobs.keysEndpoint === 'ok' ? [publicJwk, newJwk] : [publicJwk] })
       case '/userinfo':
         if (request.headers.get('authorization') !== `Bearer access-${knobs.refreshCounter}`) {
           return new Response(null, { status: 401, headers: { 'www-authenticate': 'Bearer error="invalid_token"' } })
@@ -294,8 +309,8 @@ export async function createMockProvider(): Promise<MockProvider> {
     issuer: ISSUER,
     knobs,
     sign: (claims, signedBy = 'issuer') =>
-      new SignJWT(claims).setProtectedHeader({ alg: 'ES256', kid: 'issuer-key', typ: 'at+jwt' })
-        .sign(signedBy === 'other' ? otherKeys.privateKey : issuerKeys.privateKey),
+      new SignJWT(claims).setProtectedHeader({ alg: 'ES256', kid: signedBy === 'new-key' ? 'new-key' : 'issuer-key', typ: 'at+jwt' })
+        .sign(signedBy === 'issuer' ? issuerKeys.privateKey : otherKeys.privateKey),
     async fetch(input, init = {}) {
       const request = new Request(input, init)
       const path = new URL(request.url).pathname

@@ -101,6 +101,17 @@ class ActAs:
 
 
 @dataclasses.dataclass(frozen=True, repr=False)
+class RotatedRefreshToken:
+    """The refresh token of an answer that could not be verified for want of the issuer's keys: the only thing such an
+    answer gives the app. Never shown by ``repr``."""
+
+    value: Secret
+
+    def __repr__(self) -> str:
+        return "RotatedRefreshToken(redacted)"
+
+
+@dataclasses.dataclass(frozen=True, repr=False)
 class Tokens:
     """The tokens of a sign-in or a refresh. Never shown by ``repr``.
 

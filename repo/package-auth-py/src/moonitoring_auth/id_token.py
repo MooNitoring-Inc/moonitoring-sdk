@@ -1,12 +1,10 @@
-"""Verifying an ID token (OpenID Connect Core, section 3.1.3.7), and the cache of the issuer's keys."""
+"""Verifying an ID token (OpenID Connect Core, section 3.1.3.7), and choosing its key in the issuer's key set."""
 
 from __future__ import annotations
 
 import base64
 import dataclasses
 import json
-import threading
-import time
 from typing import Any
 
 import jwt
@@ -19,11 +17,6 @@ from .tokens import IdTokenClaims
 DEFAULT_ALGORITHMS = ("ES256", "RS256", "EdDSA")
 _ASYMMETRIC = frozenset({"ES256", "ES384", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "EdDSA"})
 _FAMILY = {"EC": ("ES256", "ES384"), "RSA": ("RS256", "RS384", "RS512", "PS256", "PS384", "PS512"), "OKP": ("EdDSA",)}
-
-#: How long the keys are used before they are fetched again.
-FRESH_FOR = 600.0
-#: The shortest time between two fetches caused by an unknown key.
-MIN_REFETCH = 30.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -52,39 +45,6 @@ def read_header(token: Secret, announced: tuple[str, ...]) -> tuple[str, str | N
         raise IdTokenError(IdTokenReason.UNSUPPORTED_ALGORITHM)
     kid = header.get("kid")
     return alg, kid if isinstance(kid, str) else None
-
-
-class JwksCache:
-    """The issuer's public keys, kept for :data:`FRESH_FOR` seconds. Safe to share between threads."""
-
-    def __init__(self) -> None:
-        self._keys: list[dict[str, Any]] | None = None
-        self._at = 0.0
-        self._lock = threading.Lock()
-
-    def lookup(self, kid: str | None, alg: str) -> tuple[Any | None, bool]:
-        """The key for ``kid`` and ``alg`` from the cache, and whether a fetch may be tried when there is none."""
-        with self._lock:
-            keys, age = self._keys, time.monotonic() - self._at
-        if keys is None or age >= FRESH_FOR:
-            return None, True
-        return select(keys, kid, alg), age >= MIN_REFETCH
-
-    def store(self, document: Any) -> None:
-        keys = document.get("keys") if isinstance(document, dict) else None
-        if not isinstance(keys, list):
-            raise IdTokenError(IdTokenReason.UNKNOWN_KEY)
-        with self._lock:
-            self._keys = [key for key in keys if isinstance(key, dict)]
-            self._at = time.monotonic()
-
-    def select_fetched(self, kid: str | None, alg: str) -> Any:
-        with self._lock:
-            keys = self._keys or []
-        key = select(keys, kid, alg)
-        if key is None:
-            raise IdTokenError(IdTokenReason.UNKNOWN_KEY)
-        return key
 
 
 def select(keys: list[dict[str, Any]], kid: str | None, alg: str) -> Any | None:

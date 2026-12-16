@@ -68,15 +68,35 @@ needs.
 | `timeoutMs` | `10000` | for each call to the issuer, the whole answer included |
 | `clockTolerance` | `60` | seconds the clocks may disagree on the ID token's times |
 | `discoveryTtl` | `3600` | seconds the metadata is kept |
+| `keysMaxAge` | `600` | seconds the issuer's keys are used before a grant fetches them again (below) |
 
 **Every refusal is a `MoonitoringAuthError`** whose `code` says why: `state_mismatch`, `issuer_mismatch`,
 `missing_issuer`, `duplicate_parameter`, `access_denied`, `oauth` (with the server's `oauthError`, such as
 `invalid_grant`), `status`, `too_many_requests`, `timeout`, `unreachable`, `discovery`, `id_token_signature`,
-`id_token_expired`, `id_token_nonce`, `id_token_audience`, `act_as_*`, … No message ever carries a token, a code, a
-verifier or a secret.
+`id_token_expired`, `id_token_nonce`, `id_token_audience`, `act_as_*`, `keys_unavailable`, … No message ever carries
+a token, a code, a verifier or a secret.
 
 `safeReturnTo(path)` keeps a path of your own site and turns anything else (`//evil.example`, `https://…`) into `/`,
 so the page to return to cannot make your sign-in an open redirect.
+
+## When the keys cannot be fetched
+
+**A failing keys endpoint never costs the person their sign-in.** Before a code exchange, a refresh or a switch, keys
+missing or older than `keysMaxAge` are fetched first. If that fails, the last good keys are kept and refetching
+pauses (30 seconds, doubling at each failure that follows, at most 10 minutes; a success resets it), so an outage
+costs no waiting. Only with no keys at all does the call stop, before anything is sent: the refresh token is not
+spent. One fetch runs at a time, and one made while keys are cached waits at most 2 seconds.
+
+A key the client holds verifies a grant's answer however old the keys are. An unknown key fetches the keys once more
+at once; if it is still unknown, or the fetch fails, the error is `keys_unavailable`, as is every failure of a fetch
+(unreachable, timeout, a status that is not 2xx, a proxy's 401 included, a body that is not a key set), with the cause
+in `cause`.
+
+**When it comes after the grant was answered, the error carries the refresh token the issuer rotated to** in
+`rotatedRefreshToken`, and nothing else: the one you sent is spent. **Keep only that refresh token**: after a refresh
+or a switch, keep it in the session and renew with it once the keys are back; after a sign-in the person is not
+signed in, so revoke it (`revoke(rotatedRefreshToken)`) and start again. It is not enumerable, so a logged error does
+not show it.
 
 ## Typed refusals
 

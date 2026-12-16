@@ -127,6 +127,24 @@ configured issuer, and no discovery call is made. It must also announce
 `authorization_response_iss_parameter_supported`, so that every callback's `iss` is checked. The client never follows
 a redirect, whatever `http_client` it is given.
 
+## When the keys cannot be fetched
+
+The client keeps the issuer's last good keys. **Before a sign-in's code exchange, a refresh or a switch it fetches
+them again when they are older than `keys_max_age`** (600 seconds); if that fetch fails it keeps the old ones, and
+with no keys at all nothing is sent, so the refresh token is not spent. After a failed fetch it waits before trying
+again (30 seconds, doubling up to 10 minutes; a success resets it), so an outage costs no waiting; a fetch while keys
+are cached waits at most 2 seconds, and callers share one fetch at a time.
+
+**A grant's answer** verifies with a key the client holds, whatever its age; an unknown key is fetched once more at
+once. **A token the app holds** (`verify_id_token`) verifies with cached keys only while they are younger than
+`keys_max_stale` (24 hours), and an unknown key is fetched again at most every 30 seconds.
+
+Every failure is a `KeysUnavailableError`, with the cause chained (unreachable, a timeout, a status such as 429, 503
+or a proxy's 401, a body that is not a key set). When the issuer already answered the grant, **`error.refresh_token`
+is the rotated refresh token, the only thing to keep**: the one sent is spent. After a renewal keep it in the session,
+`session = session.keep_rotated_refresh_token(error.refresh_token)`, answer 503 and renew at the next request; after a
+sign-in revoke it, `client.revoke(error.refresh_token.value)`, and start again.
+
 ## Typed refusals
 
 Every refusal of the token and revocation endpoints is an `OAuthError`: `error` as received, `kind` normalized
@@ -140,14 +158,14 @@ error's message names only the code and the refusal.
 
 | | |
 | --- | --- |
-| `ClientConfig` | `client_id`, `client_secret`, `redirect_uri`, `scopes` (`openid profile email`), `environment` (`PRODUCTION`), `issuer`, `timeout`, `clock_skew`, `headers`, `header_source`, `act_as_endpoint` |
+| `ClientConfig` | `client_id`, `client_secret`, `redirect_uri`, `scopes` (`openid profile email`), `environment` (`PRODUCTION`), `issuer`, `timeout`, `clock_skew`, `headers`, `header_source`, `act_as_endpoint`, `keys_max_age` (600 seconds), `keys_max_stale` (86400 seconds) |
 | `Client`, `AsyncClient` | `discover(config, http_client=None)`, `from_metadata(config, document, http_client=None)`, `authorization_request(options)`, `finish_sign_in(pending, callback)`, `refresh(refresh_token, params)`, `switch_organization(refresh_token, organization_id)`, `revoke(token, hint)`, `userinfo(access_token, subject)`, `verify_id_token(id_token, nonce)`, `metadata` |
 | `AuthorizationOptions` | `redirect_uri`, `scopes`, `prompt`, `login_hint`, `params`, `act_as_session` |
 | `CallbackParams` | `from_query(query)`, `from_url(url)`: a repeated parameter is refused |
 | `sign_in_with_browser`, `LoopbackListener` | the native flow (RFC 8252) |
-| `CookieSealer`, `WebSession`, `safe_return_to` | the web flow: AES-256-GCM sealed cookies, return paths of this site only; `WebSession.active_organization`, `act_as`, `app_data`, `with_app_data(data)`, `has_ended()`, `revocation()` |
+| `CookieSealer`, `WebSession`, `safe_return_to` | the web flow: AES-256-GCM sealed cookies, return paths of this site only; `WebSession.active_organization`, `act_as`, `app_data`, `with_app_data(data)`, `keep_rotated_refresh_token(rotated)`, `has_ended()`, `revocation()` |
 | `Tokens`, `IdTokenClaims`, `UserInfo`, `ActAs`, `Secret` | results; `Tokens.subject` names the person when something verified says it; `Secret` never shows its value in `repr` or `str` |
-| Errors | `MoonitoringAuthError` and its subclasses; `CallbackError.reason`, `IdTokenError.reason`, `ActAsError.reason` say why; `AccessTokenError` for an access token that is not a valid Organization token; `OAuthError.kind`, `TooManyRequestsError.retry_after` |
+| Errors | `MoonitoringAuthError` and its subclasses; `CallbackError.reason`, `IdTokenError.reason`, `ActAsError.reason` say why; `AccessTokenError` for an access token that is not a valid Organization token; `KeysUnavailableError.refresh_token` (a `RotatedRefreshToken`); `OAuthError.kind`, `TooManyRequestsError.retry_after` |
 
 **What is refused**: a wrong or missing `state` (compared in constant time), a repeated parameter, an `iss` of another
 issuer or a missing one when the issuer announces it (RFC 9207), an ID token with another `nonce` or none, another

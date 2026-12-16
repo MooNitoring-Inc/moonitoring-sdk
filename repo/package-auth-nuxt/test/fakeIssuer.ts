@@ -14,6 +14,8 @@ const testdata = (name: string) => readFileSync(fileURLToPath(new URL(`../../../
 const ISSUER_KEY = testdata('issuer-es256.pem')
 const OTHER_KEY = testdata('other-es256.pem')
 const ISSUER_JWK = JSON.parse(testdata('issuer-es256.jwk.json')) as Record<string, string>
+/** The issuer's next key: the other test key, published under its own kid once the issuer rotates. */
+const NEW_JWK = { ...(JSON.parse(testdata('other-es256.jwk.json')) as Record<string, string>), kid: 'new-key' }
 
 export const CLIENT_ID = 'test-app'
 export const CLIENT_SECRET = 'test-secret'
@@ -63,6 +65,14 @@ export interface FakeIssuer {
     actAsOnPersonCode: boolean
     /** The access token of a person's sign-in or renewal, instead of `access-<n>`. */
     accessToken?: string
+    /**
+     * How the keys endpoint answers: `ok_old` (the default) publishes `issuer-key`, `ok` also `new-key`, `ok_new` only
+     * `new-key`; a status;
+     * `timeout` never answers; `unreachable` closes the connection.
+     */
+    keysEndpoint: 'ok' | 'ok_old' | 'ok_new' | '503' | '429' | '401' | 'timeout' | 'unreachable'
+    /** The key that signs the ID tokens of the `good` mode: `issuer-key`, or `new-key`, which `ok` alone publishes. */
+    tokenKey: 'issuer-key' | 'new-key'
     /** A switch leaves `activeOrganization` as the knob says, instead of the Organization asked for. */
     fixedOrganization?: boolean
   }
@@ -73,7 +83,7 @@ export interface FakeIssuer {
   /** What the Console's act-as page does: a code bound to the `session` asked for, and the `state`; no `iss`. */
   authorizeActAs(url: string): string
   /** Signs `claims` with the issuer's key (`issuer-key`), or with the key it never published. */
-  sign(claims: JWTPayload, signedBy?: 'issuer' | 'other'): Promise<string>
+  sign(claims: JWTPayload, signedBy?: 'issuer' | 'other' | 'new-key'): Promise<string>
   close(): Promise<void>
 }
 
@@ -103,6 +113,8 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
     actAs: 'good',
     actAsSeconds: 1800,
     actAsOnPersonCode: false,
+    keysEndpoint: 'ok_old',
+    tokenKey: 'issuer-key',
   }
   let issuer = ''
 
@@ -153,8 +165,9 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
     if (mode === 'shared_secret') {
       return new SignJWT(claims).setProtectedHeader({ alg: 'HS256' }).sign(new TextEncoder().encode(CLIENT_SECRET.repeat(4)))
     }
-    const key = await importPKCS8(mode === 'other_key' ? OTHER_KEY : ISSUER_KEY, 'ES256')
-    return new SignJWT(claims).setProtectedHeader({ alg: 'ES256', kid: 'issuer-key' }).sign(key)
+    const rotated = mode === 'good' && knobs.tokenKey === 'new-key'
+    const key = await importPKCS8(mode === 'other_key' || rotated ? OTHER_KEY : ISSUER_KEY, 'ES256')
+    return new SignJWT(claims).setProtectedHeader({ alg: 'ES256', kid: rotated ? 'new-key' : 'issuer-key' }).sign(key)
   }
 
   /** The access token of a Log in as session: a JWT of the issuer, with the session's end as `exp`. */
@@ -191,7 +204,12 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
       case '/.well-known/oauth-authorization-server':
         return json(200, metadata())
       case '/jwks':
-        return json(200, { keys: [ISSUER_JWK] })
+        if (knobs.keysEndpoint === 'timeout') return
+        if (knobs.keysEndpoint === 'unreachable') return request.socket.destroy()
+        if (knobs.keysEndpoint === '401') return json(401, { error: 'invalid_client' })
+        if (knobs.keysEndpoint === '503' || knobs.keysEndpoint === '429') return json(Number(knobs.keysEndpoint), {})
+        if (knobs.keysEndpoint === 'ok_new') return json(200, { keys: [NEW_JWK] })
+        return json(200, { keys: knobs.keysEndpoint === 'ok' ? [ISSUER_JWK, NEW_JWK] : [ISSUER_JWK] })
       case '/userinfo':
         if (request.headers.authorization !== `Bearer access-${knobs.refreshCounter}`) return json(401, {})
         return json(200, { sub: SUBJECT, name: 'A Person' })
@@ -305,8 +323,12 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
       return new URLSearchParams({ code, state: query.get('state') ?? '' }).toString()
     },
     sign: async (claims, signedBy = 'issuer') =>
-      new SignJWT(claims).setProtectedHeader({ alg: 'ES256', kid: 'issuer-key', typ: 'at+jwt' })
-        .sign(await importPKCS8(signedBy === 'other' ? OTHER_KEY : ISSUER_KEY, 'ES256')),
-    close: () => new Promise(resolve => server.close(() => resolve())),
+      new SignJWT(claims).setProtectedHeader({ alg: 'ES256', kid: signedBy === 'new-key' ? 'new-key' : 'issuer-key', typ: 'at+jwt' })
+        .sign(await importPKCS8(signedBy === 'issuer' ? ISSUER_KEY : OTHER_KEY, 'ES256')),
+    close: () => new Promise((resolve) => {
+      // A keys endpoint that never answered still holds its connection.
+      server.closeAllConnections()
+      server.close(() => resolve())
+    }),
   }
 }

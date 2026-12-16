@@ -23,6 +23,7 @@ def get(url: str) -> str:
 def test_a_native_app_signs_in_and_ignores_forged_answers(fake: Fake) -> None:
     client = fake.client()
     seen: list[str] = []
+    visits: list[threading.Thread] = []
 
     def browser(url: str) -> bool:
         answer = fake.authorize(url)
@@ -33,10 +34,13 @@ def test_a_native_app_signs_in_and_ignores_forged_answers(fake: Fake) -> None:
             seen.append(get(redirect.replace("/callback", "/elsewhere")))
             seen.append(get(f"{redirect}?{answer}"))
 
-        threading.Thread(target=visit).start()
+        visits.append(threading.Thread(target=visit))
+        visits[0].start()
         return True
 
     tokens = sign_in_with_browser(client, open_browser=browser, timeout=20)
+    # The sign-in ends as soon as the listener has the answer, before the browser has read the page it got back.
+    visits[0].join(timeout=10)
     assert tokens.id_token_claims is not None and tokens.id_token_claims.subject == SUBJECT
     assert seen[0].startswith("HTTP/1.1 400")
     assert seen[1].startswith("HTTP/1.1 404")

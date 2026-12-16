@@ -31,9 +31,12 @@ from .errors import (
     IdTokenError,
     IdTokenReason,
     InvalidResponseError,
+    OAuthError,
+    StatusError,
     UnreachableError,
 )
-from .id_token import Expected, JwksCache
+from .id_token import Expected
+from .keys import CACHED_FETCH_TIMEOUT, JwksCache
 from .metadata import ProviderMetadata
 from .refusals import refusal_of
 from .secret import Secret
@@ -42,6 +45,8 @@ from .tokens import Tokens
 #: The largest answer read from the issuer.
 MAX_BODY_BYTES = 256 * 1024
 USER_AGENT = "moonitoring-auth-python/0.2.0"
+#: Every way a fetch of the keys fails: each is a key fetch that failed, never a refusal of the client.
+KEY_FETCH_FAILURES = (UnreachableError, StatusError, OAuthError, InvalidResponseError)
 _REFRESH_RESERVED = frozenset({"grant_type", "refresh_token", "client_id", "client_secret"})
 
 
@@ -54,6 +59,7 @@ class Request:
     url: str
     headers: dict[str, str]
     form: dict[str, str] | None = None
+    timeout: float | None = None
 
     def __repr__(self) -> str:
         return f"Request({self.endpoint!r})"
@@ -71,6 +77,9 @@ def check_config(config: ClientConfig) -> None:
     for name, _ in config.headers:
         refuse_reserved_header(name)
     check_act_as_endpoint(config)
+    for name, seconds in (("keys_max_age", config.keys_max_age), ("keys_max_stale", config.keys_max_stale)):
+        if not 0 <= seconds < float("inf"):
+            raise ConfigurationError(f"{name} must be a number of seconds, zero or more")
 
 
 def given_metadata(config: ClientConfig, document: object) -> ProviderMetadata:
@@ -121,7 +130,7 @@ class Core:
         check_config(config)
         self.config = config
         self.metadata = metadata
-        self.keys = JwksCache()
+        self.keys = JwksCache(config.keys_max_age, config.keys_max_stale)
 
     def authorization_request(self, options: AuthorizationOptions) -> AuthorizationRequest:
         session = options.act_as_session
@@ -179,9 +188,12 @@ class Core:
         return Request("userinfo", "GET", self.metadata.userinfo_endpoint, headers)
 
     def jwks(self) -> Request:
+        """The fetch of the keys; while keys are cached it waits at most :data:`CACHED_FETCH_TIMEOUT` seconds, so an
+        outage costs little."""
         if self.metadata.jwks_uri is None:
             raise IdTokenError(IdTokenReason.UNKNOWN_KEY)
-        return Request("jwks", "GET", self.metadata.jwks_uri, base_headers(self.config))
+        timeout = min(CACHED_FETCH_TIMEOUT, self.config.timeout) if self.keys.has_keys else None
+        return Request("jwks", "GET", self.metadata.jwks_uri, base_headers(self.config), timeout=timeout)
 
     def expected(self, nonce: Secret | None) -> Expected:
         return Expected(

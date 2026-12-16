@@ -1,0 +1,216 @@
+{
+  "description": "How every package keeps the issuer's keys (JWKS). A scenario is a person's refresh (`path` `refresh`, the default) or, with `path` `verify`, the app's own call that verifies an ID token it holds (`verify_id_token`, Rust and Python only: TypeScript has no such call and skips these). The refresh's answer carries an ID token (or, with `no_id_token`, a JWT access token of an app with Organization access only) signed by `token_key`; a `verify` scenario verifies an ID token for this client made by the test and signed by `token_key`. `cache` is the key cache before: `empty` (never fetched), `fresh` (fetched just now, default maximum age) or `stale` (fetched just now with a maximum age of zero). A non-empty cache holds `issuer-key`. `max_stale` `zero` sets the maximum staleness (default 24 h) to zero. `keys_endpoint` is how the keys endpoint answers from then on: `ok` (`issuer-key` and `new-key`), `ok_old` (only `issuer-key`), `ok_new` (only `new-key`: `issuer-key` was removed), `503`, `429`, `401` (body {\"error\":\"invalid_client\"}, as a proxy may answer), `timeout` (no answer within the client's timeout) or `unreachable` (every connection closed at once; still counted). `token_key` is `issuer-key` or `new-key` (`testdata/other-es256.pem`, published as kid `new-key`). `times` is how many refreshes or verifications are made, one after the other (default 1). `expect.result` is `verified`, `keys_unavailable` (the typed key-fetch error) or `unknown_key` (the usual refusal of a token signed by a key the issuer does not publish). `expect.grant_sent` says whether a refresh grant reached the token endpoint. `expect.refresh_token_in_error` says whether the error carries the rotated refresh token (the only thing it carries; keep it). `expect.keys_calls` is the number of calls to the keys endpoint during the first refresh or verification, `expect.keys_calls_after` during the later ones together.",
+  "scenarios": [
+    {
+      "name": "a fresh cache that holds the key: no call to the keys endpoint",
+      "cache": "fresh",
+      "keys_endpoint": "503",
+      "token_key": "issuer-key",
+      "expect": {
+        "result": "verified",
+        "grant_sent": true,
+        "keys_calls": 0
+      }
+    },
+    {
+      "name": "a stale cache is refreshed before the grant",
+      "cache": "stale",
+      "keys_endpoint": "ok",
+      "token_key": "new-key",
+      "expect": {
+        "result": "verified",
+        "grant_sent": true,
+        "keys_calls": 1
+      }
+    },
+    {
+      "name": "a stale cache whose refetch fails: the cached key still verifies",
+      "cache": "stale",
+      "keys_endpoint": "503",
+      "token_key": "issuer-key",
+      "expect": {
+        "result": "verified",
+        "grant_sent": true,
+        "keys_calls": 1
+      }
+    },
+    {
+      "name": "a stale cache whose refetch is refused with 429: the cached key still verifies",
+      "cache": "stale",
+      "keys_endpoint": "429",
+      "token_key": "issuer-key",
+      "expect": {
+        "result": "verified",
+        "grant_sent": true,
+        "keys_calls": 1
+      }
+    },
+    {
+      "name": "a stale cache whose refetch times out: the cached key still verifies",
+      "cache": "stale",
+      "keys_endpoint": "timeout",
+      "token_key": "issuer-key",
+      "expect": {
+        "result": "verified",
+        "grant_sent": true,
+        "keys_calls": 1
+      }
+    },
+    {
+      "name": "a stale cache whose refetch gets a proxy's 401: the cached key still verifies",
+      "cache": "stale",
+      "keys_endpoint": "401",
+      "token_key": "issuer-key",
+      "expect": {
+        "result": "verified",
+        "grant_sent": true,
+        "keys_calls": 1
+      }
+    },
+    {
+      "name": "a stale cache whose refetch cannot connect: the cached key still verifies",
+      "cache": "stale",
+      "keys_endpoint": "unreachable",
+      "token_key": "issuer-key",
+      "expect": {
+        "result": "verified",
+        "grant_sent": true,
+        "keys_calls": 1
+      }
+    },
+    {
+      "name": "after a grant an unknown key is fetched once more, cooldown or not; still failing, the error carries the refresh token",
+      "cache": "stale",
+      "keys_endpoint": "503",
+      "token_key": "new-key",
+      "expect": {
+        "result": "keys_unavailable",
+        "grant_sent": true,
+        "refresh_token_in_error": true,
+        "keys_calls": 2
+      }
+    },
+    {
+      "name": "a proxy's 401 is a key fetch that failed, never a refusal of the client",
+      "cache": "stale",
+      "keys_endpoint": "401",
+      "token_key": "new-key",
+      "expect": {
+        "result": "keys_unavailable",
+        "grant_sent": true,
+        "refresh_token_in_error": true,
+        "keys_calls": 2
+      }
+    },
+    {
+      "name": "no keys at all and the fetch fails: nothing is sent, the refresh token is not spent",
+      "cache": "empty",
+      "keys_endpoint": "unreachable",
+      "token_key": "issuer-key",
+      "expect": {
+        "result": "keys_unavailable",
+        "grant_sent": false,
+        "refresh_token_in_error": false,
+        "keys_calls": 1
+      }
+    },
+    {
+      "name": "after a grant, a key still unknown after the second fetch: the error carries the refresh token",
+      "cache": "stale",
+      "keys_endpoint": "ok_old",
+      "token_key": "new-key",
+      "expect": {
+        "result": "keys_unavailable",
+        "grant_sent": true,
+        "refresh_token_in_error": true,
+        "keys_calls": 2
+      }
+    },
+    {
+      "name": "a removed key stops verifying once the keys are fetched",
+      "cache": "stale",
+      "keys_endpoint": "ok_new",
+      "token_key": "issuer-key",
+      "expect": {
+        "result": "keys_unavailable",
+        "grant_sent": true,
+        "refresh_token_in_error": true,
+        "keys_calls": 2
+      }
+    },
+    {
+      "name": "an access token without an ID token, with a refetch that fails",
+      "cache": "stale",
+      "keys_endpoint": "503",
+      "token_key": "issuer-key",
+      "no_id_token": true,
+      "expect": {
+        "result": "verified",
+        "grant_sent": true,
+        "keys_calls": 1
+      }
+    },
+    {
+      "name": "an access token without an ID token, its key unknown and the fetches failing",
+      "cache": "stale",
+      "keys_endpoint": "503",
+      "token_key": "new-key",
+      "no_id_token": true,
+      "expect": {
+        "result": "keys_unavailable",
+        "grant_sent": true,
+        "refresh_token_in_error": true,
+        "keys_calls": 2
+      }
+    },
+    {
+      "name": "during an outage the cached keys are used without waiting: after a failed fetch the next refreshes do not call the keys endpoint",
+      "cache": "stale",
+      "keys_endpoint": "timeout",
+      "token_key": "issuer-key",
+      "times": 3,
+      "expect": {
+        "result": "verified",
+        "grant_sent": true,
+        "keys_calls": 1,
+        "keys_calls_after": 0
+      }
+    },
+    {
+      "name": "a token the app holds, signed by an unknown key: fetched again at most every 30 s",
+      "path": "verify",
+      "cache": "fresh",
+      "keys_endpoint": "ok",
+      "token_key": "new-key",
+      "times": 2,
+      "expect": {
+        "result": "unknown_key",
+        "keys_calls": 0,
+        "keys_calls_after": 0
+      }
+    },
+    {
+      "name": "a token the app holds, with stale keys and a failing endpoint: cached keys within the maximum staleness verify it",
+      "path": "verify",
+      "cache": "stale",
+      "keys_endpoint": "503",
+      "token_key": "issuer-key",
+      "expect": {
+        "result": "verified",
+        "keys_calls": 1
+      }
+    },
+    {
+      "name": "a token the app holds, with keys older than the maximum staleness and a failing endpoint: not verified",
+      "path": "verify",
+      "cache": "stale",
+      "max_stale": "zero",
+      "keys_endpoint": "503",
+      "token_key": "issuer-key",
+      "expect": {
+        "result": "keys_unavailable",
+        "keys_calls": 1
+      }
+    }
+  ]
+}

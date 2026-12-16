@@ -140,7 +140,8 @@ describe('the callback', () => {
 
   it.each<[IdTokenMode, string]>([
     ['other_key', 'id_token_signature'],
-    ['unknown_key', 'id_token_unknown_key'],
+    // A grant's answer signed by a key the issuer does not publish, even after fetching the keys once more.
+    ['unknown_key', 'keys_unavailable'],
     ['expired', 'id_token_expired'],
     ['not_yet_valid', 'id_token_not_yet_valid'],
     ['wrong_nonce', 'id_token_nonce'],
@@ -265,7 +266,10 @@ describe('timeouts and the network', () => {
     if (path !== '/.well-known/openid-configuration') await quick.discover()
     provider.knobs.hang.add(path)
     const started = Date.now()
-    expect((await refusal(signIn(query => query, quick))).code).toBe('timeout')
+    // The keys are fetched before the code exchange: with none, their timeout is a key fetch that failed.
+    const error = await refusal(signIn(query => query, quick))
+    expect(error.code).toBe(path === '/jwks' ? 'keys_unavailable' : 'timeout')
+    if (path === '/jwks') expect(error.cause).toMatchObject({ code: 'timeout' })
     expect(Date.now() - started).toBeLessThan(2000)
   })
 

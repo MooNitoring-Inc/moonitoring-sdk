@@ -157,7 +157,10 @@ describe('a sign-in with no scope', () => {
     const client = clientOf(provider, { scopes: [] })
     provider.knobs.accessToken = await provider.sign(claimsOf({ claims: { org: null } }))
     provider.knobs.down.add('/jwks')
-    expect((await refusal(signIn(provider, client))).code).toBe('unreachable')
+    const error = await refusal(signIn(provider, client))
+    expect(error.code).toBe('keys_unavailable')
+    expect(error.cause).toMatchObject({ code: 'unreachable' })
+    expect(provider.knobs.calls.get('/token')).toBeUndefined()
   })
 
   it('takes the subject from a verified ID token first', async () => {
