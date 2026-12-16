@@ -2,7 +2,7 @@ import { addImports, addPlugin, addServerHandler, addServerImports, createResolv
 import { defu } from 'defu'
 import type { MoonitoringAuthRoutes } from './runtime/types'
 
-export type { MoonitoringAuthRoutes, MoonitoringUser } from './runtime/types'
+export type { MoonitoringActAs, MoonitoringAuthRoutes, MoonitoringSession, MoonitoringUser } from './runtime/types'
 
 export interface ModuleOptions {
   /** The app's client id. */
@@ -13,6 +13,11 @@ export interface ModuleOptions {
   environment: 'production' | 'stage'
   /** Another issuer, such as a test server of your own; overrides `environment`. */
   issuer?: string
+  /**
+   * The Console's `/act-as/authorize` address, which turns on Log in as for a first-party web app; without it
+   * `GET /auth/act-as` answers 404.
+   */
+  actAsEndpoint?: string
   /** The scopes asked for. */
   scopes: string[]
   /** The name of the session cookie. */
@@ -24,8 +29,9 @@ export interface ModuleOptions {
 const logger = useLogger('@moonitoring/auth-nuxt')
 
 /**
- * Sign in with MooNitoring: `GET /auth/login`, `GET /auth/callback`, `POST /auth/logout` and `GET /auth/session` on
- * the server, the session in a sealed HttpOnly cookie, token refresh, and `useMoonitoringUser()` for the pages.
+ * Sign in with MooNitoring: `GET /auth/login`, `GET /auth/act-as`, `GET /auth/callback`, `POST /auth/logout`,
+ * `POST /auth/organization` and `GET /auth/session` on the server, the session in a sealed HttpOnly cookie, token
+ * refresh, and `useMoonitoringUser()` for the pages.
  *
  * The secrets come from the environment, never from `nuxt.config`: `NUXT_MOONITORING_AUTH_CLIENT_SECRET` and
  * `NUXT_MOONITORING_AUTH_SESSION_PASSWORD` (at least 32 characters).
@@ -42,7 +48,14 @@ export default defineNuxtModule<ModuleOptions>({
     environment: 'production',
     scopes: ['openid', 'profile', 'email'],
     cookieName: 'moonitoring-session',
-    routes: { login: '/auth/login', callback: '/auth/callback', logout: '/auth/logout', session: '/auth/session' },
+    routes: {
+      login: '/auth/login',
+      callback: '/auth/callback',
+      logout: '/auth/logout',
+      session: '/auth/session',
+      actAs: '/auth/act-as',
+      organization: '/auth/organization',
+    },
   },
   setup(options, nuxt) {
     const resolver = createResolver(import.meta.url)
@@ -60,6 +73,9 @@ export default defineNuxtModule<ModuleOptions>({
       cookieName: options.cookieName,
       sessionPassword: '',
       headers: {} as Record<string, string>,
+      // The issuer's metadata given instead of discovered (`NUXT_MOONITORING_AUTH_METADATA` as JSON); empty is none.
+      metadata: {} as Record<string, unknown>,
+      actAsEndpoint: options.actAsEndpoint ?? '',
       secureCookies: !nuxt.options.dev,
     })
     config.public.moonitoringAuth = defu(config.public.moonitoringAuth as Record<string, unknown> | undefined, {
@@ -71,6 +87,8 @@ export default defineNuxtModule<ModuleOptions>({
       ['callback', 'get'],
       ['logout', 'post'],
       ['session', 'get'],
+      ['actAs', 'get'],
+      ['organization', 'post'],
     ]
     for (const [name, method] of routes) {
       addServerHandler({
@@ -82,6 +100,8 @@ export default defineNuxtModule<ModuleOptions>({
     addServerImports([
       { name: 'getMoonitoringAccessToken', from: resolver.resolve('./runtime/server/utils/moonitoringAuth') },
       { name: 'getMoonitoringUser', from: resolver.resolve('./runtime/server/utils/moonitoringAuth') },
+      { name: 'getMoonitoringSession', from: resolver.resolve('./runtime/server/utils/moonitoringAuth') },
+      { name: 'configureMoonitoringAuth', from: resolver.resolve('./runtime/server/utils/moonitoringAuth') },
     ])
     addImports({ name: 'useMoonitoringUser', from: resolver.resolve('./runtime/composables/useMoonitoringUser') })
     addPlugin(resolver.resolve('./runtime/plugins/user'))

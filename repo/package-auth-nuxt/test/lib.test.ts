@@ -4,6 +4,7 @@
  */
 import { resolveIssuer, safeReturnTo } from '@moonitoring/auth'
 import { describe, expect, it } from 'vitest'
+import { combineHeaders } from '../src/runtime/server/lib/client'
 import { createAuthHandlers } from '../src/runtime/server/lib/handlers'
 
 describe('environments', () => {
@@ -41,5 +42,21 @@ describe('return paths', () => {
 describe('configuration', () => {
   it('refuses a short session password', () => {
     expect(() => createAuthHandlers({ clientId: 'a', redirectUri: 'https://a/cb', sessionPassword: 'short' })).toThrow()
+  })
+})
+
+describe('the headers of configureMoonitoringAuth', () => {
+  it('adds static headers to the runtime config\'s, the app\'s winning', () => {
+    expect(combineHeaders({ 'x-a': '1', 'x-b': '1' }, { 'X-B': '2' })).toEqual({ 'x-a': '1', 'x-b': '1', 'X-B': '2' })
+    expect(combineHeaders({ 'x-a': '1' })).toEqual({ 'x-a': '1' })
+  })
+
+  it('asks a header source for each call, its headers winning over the static ones', async () => {
+    let counter = 0
+    const combined = combineHeaders({ 'x-gate': 'static', 'x-a': '1' }, async () => ({ 'X-Gate': `gate-${++counter}` }))
+    expect(typeof combined).toBe('function')
+    const source = combined as () => Promise<Record<string, string>>
+    expect(await source()).toEqual({ 'x-a': '1', 'x-gate': 'gate-1' })
+    expect(await source()).toEqual({ 'x-a': '1', 'x-gate': 'gate-2' })
   })
 })

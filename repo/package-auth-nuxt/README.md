@@ -27,13 +27,13 @@ The secrets come from the environment, never from `nuxt.config`:
 | `NUXT_MOONITORING_AUTH_SESSION_PASSWORD` | at least 32 random characters, the same on every instance; changing it signs everyone out |
 
 Any other option can be set the same way (`NUXT_MOONITORING_AUTH_CLIENT_ID`, `…_REDIRECT_URI`, `…_ENVIRONMENT`,
-`…_ISSUER`, `…_HEADERS` for the header your access to stage needs).
+`…_ISSUER`, `…_HEADERS` for the header your access to stage needs, `…_ACT_AS_ENDPOINT`, `…_METADATA` as JSON).
 
 ## In the pages
 
 ```vue
 <script setup lang="ts">
-const { user, loggedIn, login, logout } = useMoonitoringUser()
+const { user, loggedIn, login, logout, activeOrganization, actAs, switchOrganization } = useMoonitoringUser()
 </script>
 
 <template>
@@ -55,6 +55,9 @@ export default defineEventHandler(async (event) => {
 })
 ```
 
+`getMoonitoringSession(event)` gives `{ user, activeOrganization, actAs }`, or `null` when nobody is signed in;
+`getMoonitoringUser(event)` the person alone.
+
 ## Routes
 
 | Route | |
@@ -62,10 +65,52 @@ export default defineEventHandler(async (event) => {
 | `GET /auth/login?returnTo=/path` | starts a sign-in: PKCE `S256`, `state` and `nonce` in a sealed cookie for ten minutes |
 | `GET /auth/callback` | checks `state` (constant time) and `iss` (RFC 9207), exchanges the code, verifies the ID token, opens the session |
 | `POST /auth/logout` | from this site only (`Sec-Fetch-Site` or `Origin`): revokes the refresh token and ends the session |
-| `GET /auth/session` | `{ user }` for the pages: `sub`, `name`, `email`, `picture`; never a token |
+| `GET /auth/act-as?session=<uuid>` | the launch address of Log in as: starts a sign-in at the Console (404 without `actAsEndpoint`) |
+| `POST /auth/organization` | from this site only, `{ organizationId }`: switches the active Organization |
+| `GET /auth/session` | `{ user, activeOrganization, actAs }` for the pages: `sub`, `name`, `email`, `picture`, the Organization, `{ actor, endsAt }`; never a token |
 
 Cookies are `HttpOnly`, `SameSite=Lax`, `Secure` outside `nuxt dev`. A refused renewal (revoked, expired) ends the
-session.
+session. A cookie sealed by an earlier version still opens.
+
+## Organizations
+
+**The session works in one Organization**: `activeOrganization`, `null` when the person has several and chose none.
+A renewal keeps the Organization of the latest answer. `switchOrganization(id)` posts to `/auth/organization`: a
+switch the issuer refuses answers 403 with `data: { code, oauthError, refusal, reason }` and **the session stays as
+it was**. A renewal refused with `organization_not_admitted` revokes the refresh token and ends the session.
+
+## Log in as
+
+**A staff member acts as a person from the Console**, for a first-party web app marked launchable. Set the Console's
+address:
+
+```ts
+moonitoringAuth: { actAsEndpoint: 'https://console.example/act-as/authorize' }
+```
+
+The Console opens `/auth/act-as?session=<uuid>`; the module sends the browser to the Console, and its callback opens
+a session as the person with `actAs: { actor, endsAt }`. **It has no refresh token and is never renewed**: past
+`endsAt` it is over, its Organization cannot be switched (409), and sign-out revokes its access token. A refused
+sign-in answers 403 for `access_denied` and `organization_not_admitted`, 400 otherwise, with `data: { code,
+oauthError?, refusal?, reason? }`.
+
+## An issuer behind a gate
+
+**The runtime config cannot carry a function**, so a header renewed for each call, or your own `fetch`, comes from a
+Nitro plugin:
+
+```ts
+// server/plugins/moonitoring-auth.ts
+export default defineNitroPlugin(() => {
+  configureMoonitoringAuth({
+    headers: async () => ({ 'Proxy-Authorization': `Bearer ${await gateToken()}` }),
+  })
+})
+```
+
+`headers` is asked before every call to the issuer and wins over the runtime config's `headers` of the same name.
+**`metadata` in the runtime config gives the issuer's metadata instead of discovering it**, for a server that reaches
+the issuer at an address of its own: it is checked like a discovered document and no discovery call is made.
 
 ## Layout
 
