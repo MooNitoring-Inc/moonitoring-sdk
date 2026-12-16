@@ -55,7 +55,8 @@ export async function authorizationRequest(
   query.append('response_type', 'code')
   query.append('client_id', options.clientId)
   query.append('redirect_uri', options.redirectUri)
-  query.append('scope', options.scopes.join(' '))
+  // No `scope` at all when none is asked for: an empty one is refused.
+  if (options.scopes.length > 0) query.append('scope', options.scopes.join(' '))
   query.append('state', state)
   query.append('code_challenge', await oauth.calculatePKCECodeChallenge(verifier))
   query.append('code_challenge_method', 'S256')

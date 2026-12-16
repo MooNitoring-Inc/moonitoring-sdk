@@ -1,9 +1,8 @@
-import { decodeProtectedHeader, errors, jwtVerify, type JWTPayload, type JWTVerifyGetKey } from 'jose'
+import type { JWTVerifyGetKey } from 'jose'
+import { verifyOrganizationToken } from './accessToken.ts'
 import type { ProviderMetadata } from './discovery.ts'
 import { isLoopback } from './environment.ts'
-import { fail, MoonitoringAuthError } from './errors.ts'
-import { isCallerError } from './http.ts'
-import { acceptedAlgorithms } from './idToken.ts'
+import { fail } from './errors.ts'
 
 /** A Log in as session: a staff member acting as a person, until `endsAt`. */
 export interface ActAs {
@@ -48,9 +47,9 @@ export function checkActAsAnswer(answer: unknown, session: string | undefined): 
 }
 
 /**
- * Verifies the access token of a Log in as session like an ID token, as an access token: the signature with the
- * issuer's keys (the same algorithms), `iss`, `exp` and `nbf` with the clock tolerance; then `aud` (`organization`),
- * `org` (the answer's active Organization), `sid` (the session), `client_id` (this client), `sub` and `act.sub`. Any failure of the token is `act_as_invalid_token`.
+ * Verifies the access token of a Log in as session as an Organization token of this issuer (see
+ * `verifyOrganizationToken`: `aud`, `client_id`, `sub` and the `org` of the answer's active Organization, both absent
+ * being equal), then its `sid` (the session) and `act.sub`. Any failure of the token is `act_as_invalid_token`.
  */
 export async function verifyActAsToken(
   token: string,
@@ -58,37 +57,9 @@ export async function verifyActAsToken(
   keys: JWTVerifyGetKey,
   expected: { clientId: string, session: string, organization: string | undefined, clockTolerance: number },
 ): Promise<ActAs> {
-  const algorithms = acceptedAlgorithms(metadata)
-  let payload: JWTPayload
-  try {
-    const alg = decodeProtectedHeader(token).alg
-    if (typeof alg !== 'string' || !algorithms.includes(alg)) throw new Error('algorithm')
-    ;({ payload } = await jwtVerify(token, keys, {
-      issuer: metadata.issuer,
-      algorithms,
-      clockTolerance: expected.clockTolerance,
-      requiredClaims: ['iss', 'exp', 'sub'],
-    }))
-  }
-  catch (error) {
-    // The network's failures (and the header source's) are not the token's.
-    if (isCallerError(error) || error instanceof MoonitoringAuthError) throw error
-    if (error instanceof errors.JWKSTimeout) fail('timeout', 'the issuer\'s keys did not arrive in time')
-    fail('act_as_invalid_token', 'the Log in as access token was refused')
-  }
-  const claims = payload as JWTPayload & { sid?: unknown, client_id?: unknown, org?: unknown, act?: { sub?: unknown } }
+  const message = 'the Log in as access token was refused'
+  const claims = await verifyOrganizationToken(token, metadata, keys, expected, 'act_as_invalid_token', message)
   const actor = claims.act?.sub
-  const audience = Array.isArray(claims.aud) && claims.aud.length === 1 ? claims.aud[0] : claims.aud
-  if (
-    audience !== 'organization'
-    || expected.organization === undefined || claims.org !== expected.organization
-    || claims.sid !== expected.session
-    || claims.client_id !== expected.clientId
-    || typeof claims.sub !== 'string' || claims.sub === ''
-    || typeof actor !== 'string' || actor === ''
-    || typeof claims.exp !== 'number'
-  ) {
-    fail('act_as_invalid_token', 'the Log in as access token was refused')
-  }
+  if (claims.sid !== expected.session || typeof actor !== 'string' || actor === '') fail('act_as_invalid_token', message)
   return { session: expected.session, subject: claims.sub, actor, endsAt: claims.exp }
 }

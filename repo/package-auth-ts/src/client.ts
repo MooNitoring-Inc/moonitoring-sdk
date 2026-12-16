@@ -1,5 +1,6 @@
 import { createRemoteJWKSet, customFetch as joseFetch, type JWTVerifyGetKey } from 'jose'
 import * as oauth from 'oauth4webapi'
+import { looksLikeJwt, verifyOrganizationToken } from './accessToken.ts'
 import { checkActAsAnswer, checkActAsEndpoint, verifyActAsToken, type ActAs } from './actAs.ts'
 import { actAsAuthorizationRequest, authorizationRequest, checkCallback, type PendingAuthorization } from './authorization.ts'
 import { checkMetadata, discover, type ProviderMetadata } from './discovery.ts'
@@ -68,6 +69,11 @@ export interface Tokens {
   scope?: string
   /** The verified claims of the ID token, when one was issued. */
   claims?: IdTokenClaims
+  /**
+   * Whom the tokens are about: the verified ID token's `sub`, else the Log in as session's person, else the `sub` of
+   * an access token verified as this issuer's Organization token; absent when none of them says.
+   */
+  subject?: string
   /** The Organization the tokens work in; absent when the person has several and chose none. */
   activeOrganization?: string
   /** The Log in as session, for a sign-in started with `actAs`; its tokens have no refresh token and no ID token. */
@@ -100,7 +106,7 @@ export interface MoonitoringClient {
    * ID token. `callback` is the URL the browser came back to, or its query.
    */
   handleCallback(pending: PendingAuthorization, callback: URL | URLSearchParams | string): Promise<Tokens>
-  /** A new access token. With `expectedSubject`, an ID token about anyone else is refused. */
+  /** A new access token. With `expectedSubject`, tokens about anyone else (by any source of `subject`) are refused. */
   refresh(refreshToken: string, options?: { expectedSubject?: string }): Promise<Tokens>
   /**
    * A refresh that moves the tokens to another Organization of the person. A refusal is an `oauth` error, such as
@@ -221,9 +227,6 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
     catch (error) {
       throw fromOAuth(error, 'token')
     }
-    if (verified && expected.subject !== undefined && verified.claims.sub !== expected.subject) {
-      fail('subject_mismatch', 'the ID token is about another subject')
-    }
     checkActAsAnswer(document?.act_as, expected.actAsSession)
     // Only a UUID is an Organization id; anything else is dropped, as if absent.
     const organization = isUuid(document?.active_organization) ? document.active_organization : undefined
@@ -235,6 +238,21 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
         clientId: config.clientId, session: expected.actAsSession, organization, clockTolerance,
       })
     }
+    // A person's sign-in with no ID token (Organization access only): the subject is the access token's, when it is a
+    // JWT of this issuer. A token that is not a JWT is another issuer's to read: no subject, no error.
+    let accessSubject: string | undefined
+    if (!verified && !actAs && looksLikeJwt(result.access_token)) {
+      const keys = await discovery().keys
+      if (!keys) fail('discovery', 'the issuer publishes no jwks_uri')
+      const claims = await verifyOrganizationToken(result.access_token, metadata, keys, {
+        clientId: config.clientId, organization, clockTolerance,
+      }, 'access_token_invalid', 'the access token was refused')
+      accessSubject = claims.sub
+    }
+    const subject = verified?.claims.sub ?? actAs?.subject ?? accessSubject
+    if (expected.subject !== undefined && subject !== undefined && subject !== expected.subject) {
+      fail('subject_mismatch', 'the tokens are about another subject')
+    }
     return {
       accessToken: result.access_token,
       refreshToken: result.refresh_token,
@@ -242,6 +260,7 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
       expiresAt: typeof result.expires_in === 'number' ? Math.floor(Date.now() / 1000) + result.expires_in : undefined,
       scope: result.scope,
       claims: verified?.claims,
+      ...(subject !== undefined ? { subject } : {}),
       ...(organization !== undefined ? { activeOrganization: organization } : {}),
       ...(actAs ? { actAs } : {}),
     }

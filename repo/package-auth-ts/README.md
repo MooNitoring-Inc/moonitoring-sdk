@@ -35,8 +35,20 @@ const client = createMoonitoringClient({
 | `client.revoke(token, hint = 'refresh_token')` | revokes a token; a refresh token ends its whole chain |
 | `client.userinfo(accessToken, expectedSubject?)` | the person's claims at `/userinfo` |
 
-`Tokens` is `{ accessToken, refreshToken?, idToken?, expiresAt?, scope?, claims?, activeOrganization?, actAs? }`, with
-`expiresAt` in seconds since the epoch and `claims` the verified claims of the ID token (`sub`, `email`, `name`, …).
+`Tokens` is `{ accessToken, refreshToken?, idToken?, expiresAt?, scope?, claims?, subject?, activeOrganization?,
+actAs? }`, with `expiresAt` in seconds since the epoch and `claims` the verified claims of the ID token (`sub`,
+`email`, `name`, …). `subject` is whom the tokens are about: the ID token's `sub`, else the Log in as session's
+person, else the access token's (below).
+
+## Organization access only
+
+**An app may ask for no scope at all** (`scopes: []`): the address then carries no `scope` and no `nonce`, and no ID
+token comes. The subject is then the access token's: when it is a JWT, it is verified as an **Organization token of
+this issuer** (the issuer's keys, `iss`, `exp` and `nbf`, `aud` exactly `organization`, `client_id` this app, a `sub`,
+and `org` equal to the answer's active Organization, both absent being equal); one that fails is
+`access_token_invalid`. An access token that is not a JWT is another issuer's to read: no subject, no error. A sign-in
+that sent a `nonce` still needs its ID token. With `expectedSubject`, a refresh about anyone else is refused
+(`subject_mismatch`), whichever token says it.
 
 | Option | Default | |
 | --- | --- | --- |
@@ -45,7 +57,7 @@ const client = createMoonitoringClient({
 | `clientAuthentication` | `client_secret_basic` | or `client_secret_post` |
 | `scopes` | `openid profile email` | |
 | `environment` | `production` | `https://access.moonitoring.com`; `stage` is `https://stage-access.moonitoring.com` |
-| `issuer` | | another issuer, such as a test server: https, or http on a loopback address |
+| `issuer` | | another issuer, such as a test server: https, or http on a loopback address (see "A dev issuer in Docker") |
 | `headers` | none | sent with every call to the issuer, such as the one your access to stage needs; or a `HeaderSource` (below) |
 | `metadata` | discovered | the issuer's metadata, given instead of discovered (below) |
 | `actAsEndpoint` | none | the Console's `/act-as/authorize` address, for Log in as (below) |
@@ -105,7 +117,7 @@ const { url, pending } = await client.createAuthorizationRequest({ actAs: sessio
 The browser goes to the Console with PKCE and a `state` only: no scope, no nonce. The callback accepts an answer with
 no `iss`, since the Console sends none, and the answer must carry the same session (`act_as_missing`,
 `act_as_session_mismatch`). The access token is verified against the issuer's keys like an ID token (`iss`, `exp`, `aud`
-`organization`, `org` the answer's active Organization, its `sid`, `client_id`, `sub` and `act.sub`; else
+`organization`, `org` the answer's active Organization (a person with no Organization has neither), its `sid`, `client_id`, `sub` and `act.sub`; else
 `act_as_invalid_token`). `tokens.actAs` is then `{ session, subject,
 actor, endsAt }`. **There is no refresh token and no ID token**: the session ends at `endsAt`, or when the app
 revokes the access token (`revoke(accessToken, 'access_token')`). A person's sign-in answered as a Log in as is
@@ -212,6 +224,14 @@ export default {
   },
 }
 ```
+
+## A dev issuer in Docker
+
+**Plain http is allowed only on this computer** (`127.0.0.1`, `::1`, `localhost`). To reach a dev issuer that runs in
+Docker or on another machine, run a relay that listens on `127.0.0.1` where the app runs and forwards to it, such as
+`socat TCP-LISTEN:8100,fork,reuseaddr,bind=127.0.0.1 TCP:host.docker.internal:8100` in the app container's network
+namespace. Use `http://127.0.0.1:8100` as the issuer: it must be the `iss` the dev issuer writes. Or give its
+`metadata`, whose endpoints must then be on the loopback too.
 
 ## Development
 
