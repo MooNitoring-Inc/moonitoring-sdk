@@ -43,9 +43,9 @@ export interface Knobs {
   hang: Set<string>
   /**
    * How the keys endpoint answers (`/jwks` in `hang` or `down` for a timeout or an unreachable one): `ok_old` (the
-   * default) publishes `issuer-key`, `ok` also `new-key`, the others answer that status.
+   * default) publishes `issuer-key`, `ok` also `new-key`, `ok_new` only `new-key`, the others answer that status.
    */
-  keysEndpoint: 'ok' | 'ok_old' | '503' | '429' | '401'
+  keysEndpoint: 'ok' | 'ok_old' | 'ok_new' | '503' | '429' | '401'
   /** The key that signs the ID tokens of the `good` mode: `issuer-key`, or `new-key`, which `ok` alone publishes. */
   tokenKey: 'issuer-key' | 'new-key'
   /** Paths whose call fails as if the network were down. */
@@ -221,6 +221,7 @@ export async function createMockProvider(): Promise<MockProvider> {
       case '/jwks':
         if (knobs.keysEndpoint === '401') return json(401, { error: 'invalid_client' })
         if (knobs.keysEndpoint === '503' || knobs.keysEndpoint === '429') return json(Number(knobs.keysEndpoint), {})
+        if (knobs.keysEndpoint === 'ok_new') return json(200, { keys: [newJwk] })
         return json(200, { keys: knobs.keysEndpoint === 'ok' ? [publicJwk, newJwk] : [publicJwk] })
       case '/userinfo':
         if (request.headers.get('authorization') !== `Bearer access-${knobs.refreshCounter}`) {

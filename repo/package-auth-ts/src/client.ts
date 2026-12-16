@@ -7,7 +7,7 @@ import { isLoopback, resolveIssuer, type MoonitoringEnvironment } from './enviro
 import { fail, MoonitoringAuthError } from './errors.ts'
 import { checkHeaders, guardedFetch, type Fetch, type HeaderSource } from './http.ts'
 import { verifyIdToken, type IdTokenClaims } from './idToken.ts'
-import { DEFAULT_KEYS_MAX_AGE_SECONDS, KeyCache } from './keys.ts'
+import { CACHED_FETCH_TIMEOUT_MS, DEFAULT_KEYS_MAX_AGE_SECONDS, KeyCache } from './keys.ts'
 import { fromOAuth } from './oauthErrors.ts'
 import { refusalOf } from './refusals.ts'
 import { isUuid } from './uuid.ts'
@@ -150,10 +150,16 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
   const clockTolerance = config.clockTolerance ?? DEFAULT_CLOCK_TOLERANCE_SECONDS
   const ttl = config.discoveryTtl ?? DEFAULT_DISCOVERY_TTL_SECONDS
   const keysMaxAge = config.keysMaxAge ?? DEFAULT_KEYS_MAX_AGE_SECONDS
+  if (typeof keysMaxAge !== 'number' || !Number.isFinite(keysMaxAge) || keysMaxAge < 0) {
+    fail('configuration', 'keysMaxAge is a number of seconds, zero or more')
+  }
   const base: Fetch = config.fetch ?? ((input, init) => globalThis.fetch(input, init))
   const headers = config.headers ?? {}
   // Fixed headers are checked now; a header source's, on each call.
-  const fetcher = guardedFetch(base, timeoutMs, typeof headers === 'function' ? headers : checkHeaders({ ...headers }))
+  const sentHeaders = typeof headers === 'function' ? headers : checkHeaders({ ...headers })
+  const fetcher = guardedFetch(base, timeoutMs, sentHeaders)
+  // A fetch of the keys while some are cached waits less: the cached ones answer meanwhile.
+  const quickFetcher = guardedFetch(base, Math.min(CACHED_FETCH_TIMEOUT_MS, timeoutMs), sentHeaders)
   const actAsEndpoint = config.actAsEndpoint === undefined ? undefined : checkActAsEndpoint(config.actAsEndpoint, issuer)
   const options = {
     [oauth.customFetch]: fetcher,
@@ -171,7 +177,7 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
     // The key cache outlives a new discovery of the same keys address, so a renewed document keeps the keys.
     const keys = metadata.then((found) => {
       if (!found.jwks_uri) return undefined
-      if (keyCache?.uri !== found.jwks_uri) keyCache = { uri: found.jwks_uri, cache: new KeyCache(found.jwks_uri, fetcher, keysMaxAge) }
+      if (keyCache?.uri !== found.jwks_uri) keyCache = { uri: found.jwks_uri, cache: new KeyCache(found.jwks_uri, fetcher, quickFetcher, keysMaxAge) }
       return keyCache.cache
     })
     // Metadata given by the app is checked once and kept.
@@ -281,8 +287,8 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
 
   /**
    * The answer of a grant. A refusal is read first, so its fields (`refusal`, `reason`, `Retry-After`) are kept. When
-   * the keys cannot be fetched to verify an answer, the error carries the new tokens, unverified: the grant was
-   * answered and its refresh token is already rotated.
+   * the keys cannot be fetched to verify an answer, the error carries the rotated refresh token alone: the grant was
+   * answered and the one sent is spent.
    */
   const tokensOf = async (response: Response, kind: 'code' | 'refresh', expected: Expected): Promise<Tokens> => {
     if (!response.ok) throw await refusalOf(response, 'token')
@@ -291,7 +297,7 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
       return await verifiedTokensOf(response, kind, expected)
     }
     catch (error) {
-      if (error instanceof MoonitoringAuthError && error.code === 'keys_unavailable') throw await withRotatedTokens(error, raw)
+      if (error instanceof MoonitoringAuthError && error.code === 'keys_unavailable') throw await withRotatedRefreshToken(error, raw)
       throw error
     }
   }
@@ -430,25 +436,18 @@ interface Expected {
   actAsSession?: string
 }
 
-/** The error of keys that could not be fetched after a grant, with the grant's tokens as they came (not verified). */
-async function withRotatedTokens(error: MoonitoringAuthError, raw: Response): Promise<MoonitoringAuthError> {
-  let document: Record<string, unknown>
+/** The error of keys that could not be fetched after a grant, with the refresh token the issuer rotated to. */
+async function withRotatedRefreshToken(error: MoonitoringAuthError, raw: Response): Promise<MoonitoringAuthError> {
+  let document: { refresh_token?: unknown } | null
   try {
-    document = await raw.json() as Record<string, unknown>
+    document = await raw.json() as { refresh_token?: unknown } | null
   }
   catch {
     return error
   }
-  if (typeof document?.access_token !== 'string') return error
-  const tokens: Tokens = {
-    accessToken: document.access_token,
-    ...(typeof document.refresh_token === 'string' ? { refreshToken: document.refresh_token } : {}),
-    ...(typeof document.id_token === 'string' ? { idToken: document.id_token } : {}),
-    ...(typeof document.expires_in === 'number' ? { expiresAt: Math.floor(Date.now() / 1000) + document.expires_in } : {}),
-    ...(typeof document.scope === 'string' ? { scope: document.scope } : {}),
-    ...(isUuid(document.active_organization) ? { activeOrganization: document.active_organization } : {}),
-  }
-  return new MoonitoringAuthError(error.code, error.message, undefined, undefined, {}, { cause: error.cause, tokens })
+  const rotated = document?.refresh_token
+  if (typeof rotated !== 'string' || rotated === '') return error
+  return new MoonitoringAuthError(error.code, error.message, undefined, undefined, {}, { cause: error.cause, rotatedRefreshToken: rotated })
 }
 
 /** The query of the URL the browser came back to. */
