@@ -3,7 +3,9 @@
  * bundles it for a neutral platform and runs it in workerd without `nodejs_compat`, where no Node API exists.
  */
 import { createMoonitoringClient, MoonitoringAuthError, type ClientConfig } from '../../src/index.ts'
-import { CLIENT_ID, CLIENT_SECRET, createMockProvider, REDIRECT_URI, SUBJECT, type IdTokenMode } from '../mockProvider.ts'
+import {
+  ACT_AS_ENDPOINT, CLIENT_ID, CLIENT_SECRET, createMockProvider, OTHER_ORGANIZATION, REDIRECT_URI, SESSION, STAFF, SUBJECT, type IdTokenMode,
+} from '../mockProvider.ts'
 
 type Outcome = { name: string, ok: boolean, detail?: string }
 
@@ -54,6 +56,27 @@ async function run(): Promise<Outcome[]> {
     check(`ID token ${mode}`, code === expected, code)
   }
   provider.knobs.idToken = 'good'
+
+  const person = await signIn()
+  provider.knobs.refuseSwitch = true
+  let refused: unknown
+  await client.switchOrganization(person.refreshToken!, OTHER_ORGANIZATION).catch((error: unknown) => (refused = error))
+  const typed = refused as MoonitoringAuthError | undefined
+  check('typed refusal', typed?.oauthKind === 'organization_not_admitted' && typed.refusal === 'blocked', typed?.code)
+  provider.knobs.refuseSwitch = false
+  const switched = await client.switchOrganization(person.refreshToken!, OTHER_ORGANIZATION)
+  check('switch of Organization', switched.activeOrganization === OTHER_ORGANIZATION)
+
+  const acting = clientWith({ actAsEndpoint: ACT_AS_ENDPOINT })
+  const start = await acting.createAuthorizationRequest({ actAs: SESSION })
+  const actAs = (await acting.handleCallback(start.pending, provider.authorizeActAs(start.url))).actAs
+  check('Log in as', actAs?.session === SESSION && actAs.actor === STAFF && actAs.subject === SUBJECT)
+
+  let counter = 0
+  const gated = clientWith({ headers: async () => ({ 'x-gate': `gate-${++counter}` }) })
+  await gated.discover()
+  check('header source', provider.knobs.headersSeen.at(-1)?.get('x-gate') === 'gate-1')
+
   provider.knobs.hang.add('/token')
   const timeout = await codeOf(signIn(query => query, clientWith({ timeoutMs: 50 })))
   check('timeout', timeout === 'timeout', timeout)

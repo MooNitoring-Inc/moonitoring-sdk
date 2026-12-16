@@ -31,11 +31,12 @@ const client = createMoonitoringClient({
 | `client.createAuthorizationRequest({ prompt?, loginHint?, params? })` | `{ url, pending }`: send the browser to `url` and keep `pending` on your server. PKCE `S256`, a fresh `state` and, with `openid`, a fresh `nonce` |
 | `client.handleCallback(pending, url)` | checks `state` (constant time) and `iss` (RFC 9207), exchanges the code with the verifier and the secret (HTTP Basic, or the form when asked or when the issuer takes only that), verifies the ID token: signature against the issuer's JWKS, `iss`, `aud`, `azp`, `exp`, `nbf`, `iat`, `nonce`. Returns `Tokens` |
 | `client.refresh(refreshToken, { expectedSubject? })` | new `Tokens`; the refresh token **rotates**, so keep the new one. An ID token about another person is refused |
+| `client.switchOrganization(refreshToken, organizationId, { expectedSubject? })` | a refresh that moves the tokens to another Organization of the person (see below) |
 | `client.revoke(token, hint = 'refresh_token')` | revokes a token; a refresh token ends its whole chain |
 | `client.userinfo(accessToken, expectedSubject?)` | the person's claims at `/userinfo` |
 
-`Tokens` is `{ accessToken, refreshToken?, idToken?, expiresAt?, scope?, claims? }`, with `expiresAt` in seconds
-since the epoch and `claims` the verified claims of the ID token (`sub`, `email`, `name`, …).
+`Tokens` is `{ accessToken, refreshToken?, idToken?, expiresAt?, scope?, claims?, activeOrganization?, actAs? }`, with
+`expiresAt` in seconds since the epoch and `claims` the verified claims of the ID token (`sub`, `email`, `name`, …).
 
 | Option | Default | |
 | --- | --- | --- |
@@ -45,7 +46,9 @@ since the epoch and `claims` the verified claims of the ID token (`sub`, `email`
 | `scopes` | `openid profile email` | |
 | `environment` | `production` | `https://access.moonitoring.com`; `stage` is `https://stage-access.moonitoring.com` |
 | `issuer` | | another issuer, such as a test server: https, or http on a loopback address |
-| `headers` | none | sent with every call to the issuer, such as the one your access to stage needs |
+| `headers` | none | sent with every call to the issuer, such as the one your access to stage needs; or a `HeaderSource` (below) |
+| `metadata` | discovered | the issuer's metadata, given instead of discovered (below) |
+| `actAsEndpoint` | none | the Console's `/act-as/authorize` address, for Log in as (below) |
 | `fetch` | the runtime's | your own, such as a test double |
 | `timeoutMs` | `10000` | for each call to the issuer, the whole answer included |
 | `clockTolerance` | `60` | seconds the clocks may disagree on the ID token's times |
@@ -53,11 +56,75 @@ since the epoch and `claims` the verified claims of the ID token (`sub`, `email`
 
 **Every refusal is a `MoonitoringAuthError`** whose `code` says why: `state_mismatch`, `issuer_mismatch`,
 `missing_issuer`, `duplicate_parameter`, `access_denied`, `oauth` (with the server's `oauthError`, such as
-`invalid_grant`), `status`, `timeout`, `unreachable`, `discovery`, `id_token_signature`, `id_token_expired`,
-`id_token_nonce`, `id_token_audience`, … No message ever carries a token, a code, a verifier or a secret.
+`invalid_grant`), `status`, `too_many_requests`, `timeout`, `unreachable`, `discovery`, `id_token_signature`,
+`id_token_expired`, `id_token_nonce`, `id_token_audience`, `act_as_*`, … No message ever carries a token, a code, a
+verifier or a secret.
 
 `safeReturnTo(path)` keeps a path of your own site and turns anything else (`//evil.example`, `https://…`) into `/`,
 so the page to return to cannot make your sign-in an open redirect.
+
+## Typed refusals
+
+**An issuer's refusal has the same fields whatever form it came in**: an RFC 6749 error (`{ error,
+error_description }`) or a Problem Details document (`{ type: "urn:moonitoring:problem:<slug>", title }`), at the
+token endpoint, the revocation endpoint or the callback.
+
+| Property | |
+| --- | --- |
+| `code` | `oauth`, `too_many_requests` (a 429) or `status` (an answer with no usable error code) |
+| `oauthError` | the code as it came, such as `invalid_grant` or `organization-not-admitted` |
+| `oauthKind` | the normalized kind: `invalid_grant`, `organization_not_admitted`, `refused_while_acting_as`, …, `other` |
+| `description` | `error_description`, or the Problem's `title`: no control characters, at most 300 characters |
+| `refusal`, `reason` | why an Organization did not admit the app (`blocked`, `not_listed`, `not_installed`, `inactive`, `not_a_member`) and, with `blocked`, its reason |
+| `organization` | the Organization a Problem names |
+| `retryAfter` | with `too_many_requests`: the seconds to wait, when `Retry-After` gives them |
+| `status` | the HTTP status; none at the callback |
+
+The message names the code and the refusal, never the text the server wrote.
+
+## Organizations
+
+**The tokens work in one Organization**: `tokens.activeOrganization`, absent when the person has several and chose
+none. A refresh keeps it. `switchOrganization(refreshToken, organizationId)` moves to another: it is a refresh with
+`organization_id`, so the refresh token rotates and a new ID token is verified. An id that is not a UUID is a
+`configuration` error and nothing is sent. A refusal is `oauth` with `oauthKind: 'organization_not_admitted'` and its
+`refusal`; the old refresh token still works.
+
+## Log in as
+
+**A staff member acts as a person from the Console**, for a first-party web app marked launchable. The Console opens
+the app's launch address with `?session=<uuid>`; the app starts the sign-in with that session:
+
+```ts
+const client = createMoonitoringClient({ /* … */, actAsEndpoint: 'https://console.example/act-as/authorize' })
+const { url, pending } = await client.createAuthorizationRequest({ actAs: session })
+```
+
+The browser goes to the Console with PKCE and a `state` only: no scope, no nonce. The callback accepts an answer with
+no `iss`, since the Console sends none, and the answer must carry the same session (`act_as_missing`,
+`act_as_session_mismatch`). The access token is verified against the issuer's keys like an ID token (`iss`, `exp`, its
+`sid`, `client_id`, `sub` and `act.sub`; else `act_as_invalid_token`). `tokens.actAs` is then `{ session, subject,
+actor, endsAt }`. **There is no refresh token and no ID token**: the session ends at `endsAt`, or when the app
+revokes the access token (`revoke(accessToken, 'access_token')`). A person's sign-in answered as a Log in as is
+`act_as_unexpected`; a session that is not a UUID is `act_as_invalid_session`.
+
+## An issuer behind a gate
+
+**`headers` may be a function**, a `HeaderSource`, asked before every call to the issuer (discovery, keys, token,
+revocation, userinfo). Its headers win over static ones of the same name, and what it throws reaches you as it was
+thrown. The package has no code for any gate in particular:
+
+```ts
+const client = createMoonitoringClient({
+  // …
+  headers: async () => ({ 'Proxy-Authorization': `Bearer ${await gateToken()}` }),
+})
+```
+
+**`metadata` gives the issuer's metadata instead of discovering it**, for a server that reaches the endpoints at an
+address of its own while the tokens keep the public issuer. It is checked like a discovered document (the
+configured issuer, PKCE `S256`, https endpoints), once, and the keys come from its `jwks_uri`. No discovery call is
+made.
 
 ## Keeping the sign-in and the session
 
@@ -74,6 +141,7 @@ this reference:
   `id_token_*`) ends the session.
 - **Sign-out is a `POST` from your own site** (`Sec-Fetch-Site: same-origin`, else `Origin`): delete the session, then
   `revoke` its refresh token.
+- **A Log in as session is never renewed**: it ends at `actAs.endsAt`, and its sign-out revokes the access token.
 
 ## A Cloudflare Worker
 

@@ -1,7 +1,8 @@
 import * as oauth from 'oauth4webapi'
 import { sameValue } from './compare.ts'
 import type { ProviderMetadata } from './discovery.ts'
-import { fail, safeOAuthError } from './errors.ts'
+import { fail } from './errors.ts'
+import { callbackRefusal } from './refusals.ts'
 
 const RESERVED = new Set([
   'response_type',
@@ -25,6 +26,8 @@ export interface PendingAuthorization {
   nonce?: string
   verifier: string
   redirectUri: string
+  /** The Log in as session this sign-in was started for; absent for a person's own sign-in. */
+  actAsSession?: string
 }
 
 export interface AuthorizationOptions {
@@ -64,8 +67,31 @@ export async function authorizationRequest(
 }
 
 /**
+ * The address of a Log in as sign-in, at the Console's act-as endpoint: exactly `response_type=code`, `client_id`,
+ * `redirect_uri`, PKCE `S256`, a fresh `state` and the `session`. No scope, no nonce, no other parameter.
+ */
+export async function actAsAuthorizationRequest(
+  endpoint: string,
+  options: { clientId: string, redirectUri: string, session: string },
+): Promise<{ url: string, pending: PendingAuthorization }> {
+  const verifier = oauth.generateRandomCodeVerifier()
+  const state = oauth.generateRandomState()
+  const url = new URL(endpoint)
+  const query = url.searchParams
+  query.append('response_type', 'code')
+  query.append('client_id', options.clientId)
+  query.append('redirect_uri', options.redirectUri)
+  query.append('code_challenge', await oauth.calculatePKCECodeChallenge(verifier))
+  query.append('code_challenge_method', 'S256')
+  query.append('state', state)
+  query.append('session', options.session)
+  return { url: url.toString(), pending: { state, verifier, redirectUri: options.redirectUri, actAsSession: options.session } }
+}
+
+/**
  * Checks the answer at the callback: no parameter twice, the `state` sent (constant time), the issuer's `iss`
- * (required when the issuer announces it, RFC 9207), no `error`, and a `code`. `oauth4webapi` checks it again and
+ * (required when the issuer announces it, RFC 9207; the Console of a Log in as sends none, so there it may be
+ * absent), no `error`, and a `code`. `oauth4webapi` checks it again and
  * gives the parameters its code exchange takes.
  */
 export function checkCallback(
@@ -79,20 +105,18 @@ export function checkCallback(
   const state = query.get('state')
   if (state === null) fail('missing_state', 'the answer carries no state')
   if (!sameValue(state, pending.state)) fail('state_mismatch', 'the answer\'s state is not the one sent')
+  const actAs = pending.actAsSession !== undefined
   const iss = query.get('iss')
   if (iss !== null && iss !== metadata.issuer) fail('issuer_mismatch', 'the answer names another issuer')
-  if (iss === null && metadata.authorization_response_iss_parameter_supported === true) {
+  if (iss === null && !actAs && metadata.authorization_response_iss_parameter_supported === true) {
     fail('missing_issuer', 'the answer carries no issuer')
   }
-  const error = query.get('error')
-  if (error !== null) {
-    if (error === 'access_denied') fail('access_denied', 'the person declined the sign-in')
-    const code = safeOAuthError(error) ?? 'invalid_error_code'
-    fail('oauth', `the authorization server refused the sign-in: ${code}`, code)
-  }
+  const refusal = callbackRefusal(query)
+  if (refusal) throw refusal
   if (!query.get('code')) fail('missing_code', 'the answer carries no code')
   try {
-    return oauth.validateAuthResponse(metadata, client, query, pending.state)
+    const checked = actAs ? { ...metadata, authorization_response_iss_parameter_supported: false } : metadata
+    return oauth.validateAuthResponse(checked, client, query, pending.state)
   }
   catch {
     fail('invalid_response', 'the answer at the callback was refused')

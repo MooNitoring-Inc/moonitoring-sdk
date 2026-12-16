@@ -1,12 +1,14 @@
 import { createRemoteJWKSet, customFetch as joseFetch, type JWTVerifyGetKey } from 'jose'
 import * as oauth from 'oauth4webapi'
-import { authorizationRequest, checkCallback, type PendingAuthorization } from './authorization.ts'
-import { discover, type ProviderMetadata } from './discovery.ts'
+import { checkActAsAnswer, checkActAsEndpoint, isUuid, verifyActAsToken, type ActAs } from './actAs.ts'
+import { actAsAuthorizationRequest, authorizationRequest, checkCallback, type PendingAuthorization } from './authorization.ts'
+import { checkMetadata, discover, type ProviderMetadata } from './discovery.ts'
 import { isLoopback, resolveIssuer, type MoonitoringEnvironment } from './environment.ts'
 import { fail } from './errors.ts'
-import { guardedFetch, type Fetch } from './http.ts'
+import { guardedFetch, type Fetch, type HeaderSource } from './http.ts'
 import { verifyIdToken, type IdTokenClaims } from './idToken.ts'
 import { fromOAuth } from './oauthErrors.ts'
+import { refusalOf } from './refusals.ts'
 
 const DEFAULT_SCOPES = ['openid', 'profile', 'email']
 /** Every answer of `access` comes within ten seconds; a call that hangs must never hold a request longer. */
@@ -32,8 +34,18 @@ export interface ClientConfig {
   environment?: MoonitoringEnvironment
   /** Another issuer, such as a test server of your own: https, or http on a loopback address. */
   issuer?: string
-  /** Headers sent with every call to the issuer, such as the one your access to stage needs. */
-  headers?: Record<string, string>
+  /**
+   * Headers sent with every call to the issuer, such as the one your access to stage needs; or a `HeaderSource`, a
+   * function asked before each call, for a header that is renewed (such as `Proxy-Authorization`).
+   */
+  headers?: Record<string, string> | HeaderSource
+  /**
+   * The issuer's metadata, given instead of discovered: for a server that reaches the issuer's endpoints at an
+   * address of its own. Checked like a discovered document, and never fetched.
+   */
+  metadata?: Record<string, unknown>
+  /** The Console's `/act-as/authorize` address, for Log in as: https, or http on a loopback address for a loopback issuer. */
+  actAsEndpoint?: string
   /** The `fetch` to call the issuer with; the runtime's by default. */
   fetch?: Fetch
   /** How long one call to the issuer may take, in milliseconds (default 10 000). */
@@ -55,6 +67,10 @@ export interface Tokens {
   scope?: string
   /** The verified claims of the ID token, when one was issued. */
   claims?: IdTokenClaims
+  /** The Organization the tokens work in; absent when the person has several and chose none. */
+  activeOrganization?: string
+  /** The Log in as session, for a sign-in started with `actAs`; its tokens have no refresh token and no ID token. */
+  actAs?: ActAs
 }
 
 export interface AuthorizationRequestOptions {
@@ -63,6 +79,11 @@ export interface AuthorizationRequestOptions {
   loginHint?: string
   /** Extra parameters of the authorization request; the ones the client sets itself are refused. */
   params?: Record<string, string>
+  /**
+   * The Log in as session the Console's launch address named: the sign-in goes to the act-as endpoint instead, with
+   * no scope, no nonce and none of the options above.
+   */
+  actAs?: string
 }
 
 /** A client of one issuer: discovery (cached), then sign-ins, refreshes, revocations and userinfo. */
@@ -80,7 +101,12 @@ export interface MoonitoringClient {
   handleCallback(pending: PendingAuthorization, callback: URL | URLSearchParams | string): Promise<Tokens>
   /** A new access token. With `expectedSubject`, an ID token about anyone else is refused. */
   refresh(refreshToken: string, options?: { expectedSubject?: string }): Promise<Tokens>
-  /** Revokes a token: a refresh token ends its whole chain. */
+  /**
+   * A refresh that moves the tokens to another Organization of the person. A refusal is an `oauth` error, such as
+   * `organization_not_admitted` with its `refusal`.
+   */
+  switchOrganization(refreshToken: string, organizationId: string, options?: { expectedSubject?: string }): Promise<Tokens>
+  /** Revokes a token: a refresh token ends its whole chain, the access token of a Log in as session the session. */
   revoke(token: string, hint?: 'refresh_token' | 'access_token'): Promise<void>
   /** The person's claims at `/userinfo`. With `expectedSubject`, an answer about anyone else is refused. */
   userinfo(accessToken: string, expectedSubject?: string): Promise<Record<string, unknown>>
@@ -102,6 +128,7 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
   const ttl = config.discoveryTtl ?? DEFAULT_DISCOVERY_TTL_SECONDS
   const base: Fetch = config.fetch ?? ((input, init) => globalThis.fetch(input, init))
   const fetcher = guardedFetch(base, timeoutMs, config.headers ?? {})
+  const actAsEndpoint = config.actAsEndpoint === undefined ? undefined : checkActAsEndpoint(config.actAsEndpoint, issuer)
   const options = {
     [oauth.customFetch]: fetcher,
     ...(new URL(issuer).protocol === 'http:' && isLoopback(issuer) ? { [oauth.allowInsecureRequests]: true } : {}),
@@ -111,7 +138,9 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
   const discovery = (): Discovered => {
     const now = Date.now() / 1000
     if (discovered && now < discovered.until) return discovered
-    const metadata = discover(issuer, options)
+    const metadata = config.metadata
+      ? Promise.resolve().then(() => checkMetadata({ ...config.metadata }, issuer))
+      : discover(issuer, options)
     const keys = metadata.then(found => found.jwks_uri
       ? createRemoteJWKSet(new URL(found.jwks_uri), {
           cacheMaxAge: 600_000,
@@ -120,7 +149,8 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
           [joseFetch]: fetcher as never,
         })
       : undefined)
-    const entry: Discovered = { metadata, keys, until: now + ttl }
+    // Metadata given by the app is checked once and kept.
+    const entry: Discovered = { metadata, keys, until: config.metadata ? Number.POSITIVE_INFINITY : now + ttl }
     // A failed discovery is asked again on the next call.
     const forget = () => {
       if (discovered === entry) discovered = undefined
@@ -153,27 +183,27 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
   const tokensOf = async (
     response: Response,
     kind: 'code' | 'refresh',
-    expected: { nonce?: string, requireIdToken: boolean, subject?: string },
+    expected: { nonce?: string, requireIdToken: boolean, subject?: string, actAsSession?: string },
   ): Promise<Tokens> => {
+    // A refusal is read here, so its fields (`refusal`, `reason`, `Retry-After`) are kept.
+    if (!response.ok) throw await refusalOf(response, 'token')
     const metadata = await discovery().metadata
     let verified: { claims: IdTokenClaims, alg: string } | undefined
-    if (response.ok) {
-      let document: unknown
-      try {
-        document = await response.clone().json()
-      }
-      catch {
-        fail('invalid_response', 'the token endpoint did not answer JSON')
-      }
-      const idToken = (document as { id_token?: unknown } | null)?.id_token
-      if (typeof idToken === 'string') {
-        const keys = await discovery().keys
-        if (!keys) fail('discovery', 'the issuer publishes no jwks_uri')
-        verified = await verifyIdToken(idToken, metadata, keys, { clientId: config.clientId, nonce: expected.nonce, clockTolerance })
-      }
-      else if (expected.requireIdToken) {
-        fail('id_token_missing', 'no ID token was issued')
-      }
+    let document: { id_token?: unknown, active_organization?: unknown, act_as?: unknown } | null
+    try {
+      document = await response.clone().json()
+    }
+    catch {
+      fail('invalid_response', 'the token endpoint did not answer JSON')
+    }
+    const idToken = document?.id_token
+    if (typeof idToken === 'string') {
+      const keys = await discovery().keys
+      if (!keys) fail('discovery', 'the issuer publishes no jwks_uri')
+      verified = await verifyIdToken(idToken, metadata, keys, { clientId: config.clientId, nonce: expected.nonce, clockTolerance })
+    }
+    else if (expected.requireIdToken) {
+      fail('id_token_missing', 'no ID token was issued')
     }
     let result: oauth.TokenEndpointResponse
     try {
@@ -191,6 +221,16 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
     if (verified && expected.subject !== undefined && verified.claims.sub !== expected.subject) {
       fail('subject_mismatch', 'the ID token is about another subject')
     }
+    checkActAsAnswer(document?.act_as, expected.actAsSession)
+    let actAs: ActAs | undefined
+    if (expected.actAsSession !== undefined) {
+      const keys = await discovery().keys
+      if (!keys) fail('discovery', 'the issuer publishes no jwks_uri')
+      actAs = await verifyActAsToken(result.access_token, metadata, keys, {
+        clientId: config.clientId, session: expected.actAsSession, clockTolerance,
+      })
+    }
+    const organization = document?.active_organization
     return {
       accessToken: result.access_token,
       refreshToken: result.refresh_token,
@@ -198,7 +238,24 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
       expiresAt: typeof result.expires_in === 'number' ? Math.floor(Date.now() / 1000) + result.expires_in : undefined,
       scope: result.scope,
       claims: verified?.claims,
+      ...(typeof organization === 'string' ? { activeOrganization: organization } : {}),
+      ...(actAs ? { actAs } : {}),
     }
+  }
+
+  const refreshWith = async (refreshToken: string, parameters: Record<string, string>, subject?: string): Promise<Tokens> => {
+    const metadata = await discovery().metadata
+    let response: Response
+    try {
+      response = await oauth.refreshTokenGrantRequest(metadata, clientOf(), authenticationOf(metadata), refreshToken, {
+        ...options,
+        additionalParameters: parameters,
+      })
+    }
+    catch (error) {
+      throw fromOAuth(error, 'token')
+    }
+    return tokensOf(response, 'refresh', { requireIdToken: false, subject })
   }
 
   return {
@@ -207,8 +264,20 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
     discover: () => discovery().metadata,
 
     async createAuthorizationRequest(request = {}) {
+      if (request.actAs !== undefined) {
+        if (!isUuid(request.actAs)) fail('act_as_invalid_session', 'the Log in as session is not a UUID')
+        if (!actAsEndpoint) fail('configuration', 'the act-as endpoint is not configured')
+        return actAsAuthorizationRequest(actAsEndpoint, { clientId: config.clientId, redirectUri: config.redirectUri, session: request.actAs })
+      }
       const metadata = await discovery().metadata
-      return authorizationRequest(metadata, { clientId: config.clientId, redirectUri: config.redirectUri, scopes, ...request })
+      return authorizationRequest(metadata, {
+        clientId: config.clientId,
+        redirectUri: config.redirectUri,
+        scopes,
+        prompt: request.prompt,
+        loginHint: request.loginHint,
+        params: request.params,
+      })
     },
 
     async handleCallback(pending, callback) {
@@ -223,19 +292,20 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
       catch (error) {
         throw fromOAuth(error, 'token')
       }
-      return tokensOf(response, 'code', { nonce: pending.nonce, requireIdToken: pending.nonce !== undefined })
+      const actAsSession = pending.actAsSession
+      // A Log in as sign-in has no nonce and no ID token; one that comes anyway is verified without a nonce.
+      return tokensOf(response, 'code', {
+        nonce: actAsSession === undefined ? pending.nonce : undefined,
+        requireIdToken: actAsSession === undefined && pending.nonce !== undefined,
+        actAsSession,
+      })
     },
 
-    async refresh(refreshToken, refreshOptions = {}) {
-      const metadata = await discovery().metadata
-      let response: Response
-      try {
-        response = await oauth.refreshTokenGrantRequest(metadata, clientOf(), authenticationOf(metadata), refreshToken, options)
-      }
-      catch (error) {
-        throw fromOAuth(error, 'token')
-      }
-      return tokensOf(response, 'refresh', { requireIdToken: false, subject: refreshOptions.expectedSubject })
+    refresh: (refreshToken, refreshOptions = {}) => refreshWith(refreshToken, {}, refreshOptions.expectedSubject),
+
+    async switchOrganization(refreshToken, organizationId, switchOptions = {}) {
+      if (!isUuid(organizationId)) fail('configuration', 'the Organization id is not a UUID')
+      return refreshWith(refreshToken, { organization_id: organizationId }, switchOptions.expectedSubject)
     },
 
     async revoke(token, hint = 'refresh_token') {
@@ -248,8 +318,7 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
         })
         // RFC 7009 answers 200; any 2xx means the token is gone.
         if (response.status >= 200 && response.status < 300) return
-        await oauth.processRevocationResponse(response)
-        fail('status', `the revocation endpoint answered with status ${response.status}`)
+        throw await refusalOf(response, 'revocation')
       }
       catch (error) {
         throw fromOAuth(error, 'revocation')

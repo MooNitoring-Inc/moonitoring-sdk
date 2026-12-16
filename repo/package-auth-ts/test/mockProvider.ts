@@ -1,7 +1,7 @@
 /**
  * A fake issuer as a `fetch` function, with Web standard APIs only, so the same tests run on Node and in the Workers
- * runtime: discovery, JWKS, token, userinfo and revocation, with knobs that make it misbehave in the ways the client
- * must refuse. Its keys are made for each run.
+ * runtime: discovery, JWKS, token, userinfo and revocation, the active Organization and its switch, and the Console's
+ * Log in as, with knobs that make it misbehave in the ways the client must refuse. Its keys are made for each run.
  */
 import { exportJWK, generateKeyPair, SignJWT, type CryptoKey, type JWTPayload } from 'jose'
 
@@ -10,6 +10,16 @@ export const CLIENT_ID = 'test-app'
 export const CLIENT_SECRET = 'test secret:with/odd+chars'
 export const SUBJECT = 'person-1'
 export const REDIRECT_URI = 'https://app.example/auth/callback'
+/** The Console's `/act-as/authorize`, which is not in the issuer's metadata. */
+export const ACT_AS_ENDPOINT = 'https://console.example/act-as/authorize'
+export const ORGANIZATION = '6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f'
+export const OTHER_ORGANIZATION = '0b1c2d3e-4f5a-4b6c-9d7e-8f9a0b1c2d3e'
+export const SESSION = '3a4b5c6d-7e8f-4a0b-8c1d-2e3f4a5b6c7d'
+export const STAFF = 'staff-1'
+
+/** How the answer to a Log in as code is wrong. */
+export type ActAsMode
+  = | 'good' | 'wrong_sid' | 'no_act' | 'wrong_client' | 'expired' | 'other_key' | 'no_act_as' | 'other_session'
 
 export type IdTokenMode
   = | 'good' | 'none' | 'wrong_nonce' | 'no_nonce' | 'wrong_audience' | 'many_audiences' | 'wrong_issuer'
@@ -36,6 +46,17 @@ export interface Knobs {
   /** The headers the issuer was called with. */
   headersSeen: Headers[]
   calls: Map<string, number>
+  /** The Organization the token answers name; `undefined` for a person with several who chose none. */
+  activeOrganization?: string
+  /** Refuses a switch of Organization with `organization_not_admitted`, `blocked` and a reason. */
+  refuseSwitch: boolean
+  /** The token endpoint answers 429 with this `Retry-After`. */
+  tooManyRequests?: string
+  /** What the revocation endpoint answers instead of 200, as JSON. */
+  revocationBody?: unknown
+  actAs: ActAsMode
+  /** A person's code is answered with `act_as`, as if it were a Log in as one. */
+  actAsOnPersonCode: boolean
 }
 
 export interface MockProvider {
@@ -44,6 +65,8 @@ export interface MockProvider {
   fetch: (input: string, init?: RequestInit) => Promise<Response>
   /** What the issuer's sign-in page does: records the request and gives the query of its redirect. */
   authorize(url: string): string
+  /** What the Console's act-as page does: a code bound to the `session` asked for, and the `state`; no `iss`. */
+  authorizeActAs(url: string): string
 }
 
 function base64url(bytes: Uint8Array): string {
@@ -63,7 +86,7 @@ export async function createMockProvider(): Promise<MockProvider> {
   const issuerKeys = await generateKeyPair('ES256', { extractable: true })
   const otherKeys = await generateKeyPair('ES256', { extractable: true })
   const publicJwk = { ...(await exportJWK(issuerKeys.publicKey)), kid: 'issuer-key', alg: 'ES256', use: 'sig' }
-  const codes = new Map<string, { challenge: string, nonce?: string, redirect: string }>()
+  const codes = new Map<string, { challenge: string, nonce?: string, redirect: string, session?: string }>()
   const knobs: Knobs = {
     openidDocument: true,
     issSupported: true,
@@ -78,6 +101,10 @@ export async function createMockProvider(): Promise<MockProvider> {
     authSeen: [],
     headersSeen: [],
     calls: new Map(),
+    activeOrganization: ORGANIZATION,
+    refuseSwitch: false,
+    actAs: 'good',
+    actAsOnPersonCode: false,
   }
 
   const metadata = () => ({
@@ -139,6 +166,22 @@ export async function createMockProvider(): Promise<MockProvider> {
     return new SignJWT(claims).setProtectedHeader({ alg: 'ES256', kid }).sign(key)
   }
 
+  /** The access token of a Log in as session: a JWT of the issuer, with the session's end as `exp`. */
+  const actAsToken = async (session: string, endsAt: number): Promise<string> => {
+    const now = Math.floor(Date.now() / 1000)
+    const mode = knobs.actAs
+    const claims: JWTPayload & Record<string, unknown> = {
+      iss: ISSUER, sub: SUBJECT, aud: 'organization', org: ORGANIZATION, iat: now, exp: endsAt, jti: crypto.randomUUID(),
+      auth_time: now, client_id: CLIENT_ID, act: { sub: STAFF }, sid: session,
+    }
+    if (mode === 'wrong_sid') claims.sid = crypto.randomUUID()
+    if (mode === 'no_act') delete claims.act
+    if (mode === 'wrong_client') claims.client_id = 'another-app'
+    if (mode === 'expired') claims.exp = now - 3600
+    const key = mode === 'other_key' ? otherKeys.privateKey : issuerKeys.privateKey
+    return new SignJWT(claims).setProtectedHeader({ alg: 'ES256', kid: 'issuer-key', typ: 'at+jwt' }).sign(key)
+  }
+
   const challengeOf = async (verifier: string) =>
     base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))))
 
@@ -159,13 +202,16 @@ export async function createMockProvider(): Promise<MockProvider> {
       case '/revocations': {
         const form = await formOf(request)
         if (!clientOk(request.headers.get('authorization'), form)) return json(401, { error: 'invalid_client' })
-        if (knobs.revocationStatus !== 200) return json(knobs.revocationStatus, {})
+        if (knobs.revocationStatus !== 200) return json(knobs.revocationStatus, knobs.revocationBody ?? {})
         knobs.revoked.push({ token: form.get('token') ?? '', hint: form.get('token_type_hint') })
         return new Response(null, { status: 200 })
       }
       case '/token': {
         const form = await formOf(request)
         if (!clientOk(request.headers.get('authorization'), form)) return json(401, { error: 'invalid_client' })
+        if (knobs.tooManyRequests !== undefined) {
+          return new Response(null, { status: 429, headers: { 'retry-after': knobs.tooManyRequests } })
+        }
         let nonce: string | undefined
         if (form.get('grant_type') === 'authorization_code') {
           const issued = codes.get(form.get('code') ?? '')
@@ -173,11 +219,34 @@ export async function createMockProvider(): Promise<MockProvider> {
           if (!issued || await challengeOf(form.get('code_verifier') ?? '') !== issued.challenge || form.get('redirect_uri') !== issued.redirect) {
             return json(400, { error: 'invalid_grant' })
           }
+          if (issued.session !== undefined) {
+            // A Log in as answer: no refresh token, no ID token.
+            const endsAt = Math.floor(Date.now() / 1000) + 1800
+            const answer: Record<string, unknown> = {
+              access_token: await actAsToken(issued.session, endsAt),
+              token_type: 'Bearer',
+              expires_in: knobs.expiresIn,
+              active_organization: ORGANIZATION,
+              act_as: { session: knobs.actAs === 'other_session' ? crypto.randomUUID() : issued.session, ends_at: new Date(endsAt * 1000).toISOString() },
+            }
+            if (knobs.actAs === 'no_act_as') delete answer.act_as
+            return json(200, answer)
+          }
           nonce = issued.nonce
         }
         else if (form.get('grant_type') === 'refresh_token') {
           // Rotation: only the newest refresh token of the chain is accepted; an older one is a reuse.
           if (form.get('refresh_token') !== `refresh-${knobs.refreshCounter}`) return json(400, { error: 'invalid_grant' })
+          const organization = form.get('organization_id')
+          if (organization !== null && knobs.refuseSwitch) {
+            return json(403, {
+              error: 'organization_not_admitted',
+              error_description: 'the app may not work in this Organization',
+              refusal: 'blocked',
+              reason: 'Only insurance brokers',
+            })
+          }
+          if (organization !== null) knobs.activeOrganization = organization
           knobs.refreshCounter += 1
         }
         else {
@@ -190,6 +259,8 @@ export async function createMockProvider(): Promise<MockProvider> {
           refresh_token: `refresh-${knobs.refreshCounter}`,
           scope: 'openid profile email',
         }
+        if (knobs.activeOrganization !== undefined) answer.active_organization = knobs.activeOrganization
+        if (knobs.actAsOnPersonCode) answer.act_as = { session: SESSION, ends_at: new Date(Date.now() + 1_800_000).toISOString() }
         const token = await idToken(nonce)
         if (token) answer.id_token = token
         return json(200, answer)
@@ -227,6 +298,16 @@ export async function createMockProvider(): Promise<MockProvider> {
         redirect: query.get('redirect_uri') ?? '',
       })
       return new URLSearchParams({ code, state: query.get('state') ?? '', iss: ISSUER }).toString()
+    },
+    authorizeActAs(address) {
+      const query = new URL(address).searchParams
+      const code = `act-as-code-${codes.size}-${crypto.randomUUID()}`
+      codes.set(code, {
+        challenge: query.get('code_challenge') ?? '',
+        redirect: query.get('redirect_uri') ?? '',
+        session: query.get('session') ?? '',
+      })
+      return new URLSearchParams({ code, state: query.get('state') ?? '' }).toString()
     },
   }
 }
