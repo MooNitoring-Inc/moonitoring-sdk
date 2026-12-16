@@ -265,7 +265,10 @@ describe('timeouts and the network', () => {
     if (path !== '/.well-known/openid-configuration') await quick.discover()
     provider.knobs.hang.add(path)
     const started = Date.now()
-    expect((await refusal(signIn(query => query, quick))).code).toBe('timeout')
+    // The keys are fetched before the code exchange: with none, their timeout is a key fetch that failed.
+    const error = await refusal(signIn(query => query, quick))
+    expect(error.code).toBe(path === '/jwks' ? 'keys_unavailable' : 'timeout')
+    if (path === '/jwks') expect(error.cause).toMatchObject({ code: 'timeout' })
     expect(Date.now() - started).toBeLessThan(2000)
   })
 

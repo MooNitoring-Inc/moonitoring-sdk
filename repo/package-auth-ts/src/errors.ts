@@ -1,4 +1,9 @@
-/** Why a call was refused. No error ever carries a token, a code, a verifier or a secret. */
+import type { Tokens } from './client.ts'
+
+/**
+ * Why a call was refused. No error's message ever carries a token, a code, a verifier or a secret; only the `tokens`
+ * of a `keys_unavailable` error, which the app must keep, hold tokens.
+ */
 export type AuthErrorCode
   = | 'configuration'
     | 'discovery'
@@ -30,6 +35,7 @@ export type AuthErrorCode
     | 'id_token_missing_claim'
     | 'subject_mismatch'
     | 'access_token_invalid'
+    | 'keys_unavailable'
     | 'act_as_invalid_session'
     | 'act_as_missing'
     | 'act_as_unexpected'
@@ -77,6 +83,13 @@ export interface RefusalDetails {
  * `oauthKind` its normalized kind.
  */
 export class MoonitoringAuthError extends Error {
+  /**
+   * With `keys_unavailable` after a grant was answered: the new tokens, already rotated and not verified (no claims,
+   * no subject). **Keep at least their refresh token**: the one sent is spent. Not enumerable, so a logged error does
+   * not print them.
+   */
+  declare readonly tokens?: Tokens
+
   readonly code: AuthErrorCode
   readonly oauthError?: string
   readonly status?: number
@@ -87,8 +100,16 @@ export class MoonitoringAuthError extends Error {
   readonly organization?: string
   readonly retryAfter?: number
 
-  constructor(code: AuthErrorCode, message: string, oauthError?: string, status?: number, details: RefusalDetails = {}) {
-    super(message)
+  constructor(
+    code: AuthErrorCode,
+    message: string,
+    oauthError?: string,
+    status?: number,
+    details: RefusalDetails = {},
+    extra: { cause?: unknown, tokens?: Tokens } = {},
+  ) {
+    super(message, extra.cause === undefined ? undefined : { cause: extra.cause })
+    if (extra.tokens) Object.defineProperty(this, 'tokens', { value: extra.tokens, enumerable: false })
     this.name = 'MoonitoringAuthError'
     this.code = code
     this.oauthError = oauthError

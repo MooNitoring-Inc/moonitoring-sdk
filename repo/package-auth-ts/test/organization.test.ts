@@ -116,7 +116,7 @@ describe('the header source', () => {
     expect(provider.knobs.calls.size).toBe(0)
   })
 
-  it('passes its error on from the keys too', async () => {
+  it('passes its error on from the keys too, before the grant is sent', async () => {
     const failure = new Error('no gate token')
     let failing = false
     const client = clientOf(provider, {
@@ -124,16 +124,13 @@ describe('the header source', () => {
         if (failing) throw failure
         return {}
       },
-      // The token call succeeds; the call for the keys that follows has no gate token.
-      fetch: async (input, init) => {
-        const response = await provider.fetch(input, init)
-        if (new URL(input).pathname === '/token') failing = true
-        return response
-      },
     })
     const { url, pending } = await client.createAuthorizationRequest()
+    // Discovery is done; the call for the keys, made before the code exchange, has no gate token.
+    failing = true
     await expect(client.handleCallback(pending, provider.authorize(url))).rejects.toBe(failure)
     expect(provider.knobs.calls.get('/jwks')).toBeUndefined()
+    expect(provider.knobs.calls.get('/token')).toBeUndefined()
   })
 })
 

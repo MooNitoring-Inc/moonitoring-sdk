@@ -1,13 +1,13 @@
-import { createRemoteJWKSet, customFetch as joseFetch, type JWTVerifyGetKey } from 'jose'
 import * as oauth from 'oauth4webapi'
 import { looksLikeJwt, verifyOrganizationToken } from './accessToken.ts'
 import { checkActAsAnswer, checkActAsEndpoint, verifyActAsToken, type ActAs } from './actAs.ts'
 import { actAsAuthorizationRequest, authorizationRequest, checkCallback, type PendingAuthorization } from './authorization.ts'
 import { checkMetadata, discover, type ProviderMetadata } from './discovery.ts'
 import { isLoopback, resolveIssuer, type MoonitoringEnvironment } from './environment.ts'
-import { fail } from './errors.ts'
+import { fail, MoonitoringAuthError } from './errors.ts'
 import { checkHeaders, guardedFetch, type Fetch, type HeaderSource } from './http.ts'
 import { verifyIdToken, type IdTokenClaims } from './idToken.ts'
+import { DEFAULT_KEYS_MAX_AGE_SECONDS, KeyCache } from './keys.ts'
 import { fromOAuth } from './oauthErrors.ts'
 import { refusalOf } from './refusals.ts'
 import { isUuid } from './uuid.ts'
@@ -54,6 +54,11 @@ export interface ClientConfig {
   timeoutMs?: number
   /** How far the clocks may disagree on the ID token's times, in seconds (default 60). */
   clockTolerance?: number
+  /**
+   * How old the issuer's keys may be before a grant fetches them again, in seconds (default 600). A failed fetch keeps
+   * the last good keys; see the README, "When the keys cannot be fetched".
+   */
+  keysMaxAge?: number
   /** How long the issuer's metadata is kept, in seconds (default 3600); a failed discovery is retried at once. */
   discoveryTtl?: number
 }
@@ -132,7 +137,7 @@ export interface MoonitoringClient {
 
 interface Discovered {
   metadata: Promise<ProviderMetadata>
-  keys: Promise<JWTVerifyGetKey | undefined>
+  keys: Promise<KeyCache | undefined>
   until: number
 }
 
@@ -144,6 +149,7 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const clockTolerance = config.clockTolerance ?? DEFAULT_CLOCK_TOLERANCE_SECONDS
   const ttl = config.discoveryTtl ?? DEFAULT_DISCOVERY_TTL_SECONDS
+  const keysMaxAge = config.keysMaxAge ?? DEFAULT_KEYS_MAX_AGE_SECONDS
   const base: Fetch = config.fetch ?? ((input, init) => globalThis.fetch(input, init))
   const headers = config.headers ?? {}
   // Fixed headers are checked now; a header source's, on each call.
@@ -154,6 +160,7 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
     ...(new URL(issuer).protocol === 'http:' && isLoopback(issuer) ? { [oauth.allowInsecureRequests]: true } : {}),
   }
   let discovered: Discovered | undefined
+  let keyCache: { uri: string, cache: KeyCache } | undefined
 
   const discovery = (): Discovered => {
     const now = Date.now() / 1000
@@ -161,14 +168,12 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
     const metadata = config.metadata
       ? Promise.resolve().then(() => givenMetadata(config.metadata!, issuer))
       : discover(issuer, options)
-    const keys = metadata.then(found => found.jwks_uri
-      ? createRemoteJWKSet(new URL(found.jwks_uri), {
-          cacheMaxAge: 600_000,
-          cooldownDuration: 30_000,
-          timeoutDuration: timeoutMs,
-          [joseFetch]: fetcher as never,
-        })
-      : undefined)
+    // The key cache outlives a new discovery of the same keys address, so a renewed document keeps the keys.
+    const keys = metadata.then((found) => {
+      if (!found.jwks_uri) return undefined
+      if (keyCache?.uri !== found.jwks_uri) keyCache = { uri: found.jwks_uri, cache: new KeyCache(found.jwks_uri, fetcher, keysMaxAge) }
+      return keyCache.cache
+    })
     // Metadata given by the app is checked once and kept.
     const entry: Discovered = { metadata, keys, until: config.metadata ? Number.POSITIVE_INFINITY : now + ttl }
     // A failed discovery is asked again on the next call.
@@ -200,13 +205,11 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
    * The answer of the token endpoint: the ID token verified first with `jose` (signature against the issuer's keys,
    * then the claims), then the whole answer checked by `oauth4webapi`.
    */
-  const tokensOf = async (
+  const verifiedTokensOf = async (
     response: Response,
     kind: 'code' | 'refresh',
-    expected: { nonce?: string, requireIdToken: boolean, subject?: string, requireSubject?: boolean, actAsSession?: string },
+    expected: Expected,
   ): Promise<Tokens> => {
-    // A refusal is read here, so its fields (`refusal`, `reason`, `Retry-After`) are kept.
-    if (!response.ok) throw await refusalOf(response, 'token')
     const metadata = await discovery().metadata
     let verified: { claims: IdTokenClaims, alg: string } | undefined
     let document: { id_token?: unknown, active_organization?: unknown, act_as?: unknown } | null
@@ -218,8 +221,7 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
     }
     const idToken = document?.id_token
     if (typeof idToken === 'string') {
-      const keys = await discovery().keys
-      if (!keys) fail('discovery', 'the issuer publishes no jwks_uri')
+      const keys = await keysOf()
       verified = await verifyIdToken(idToken, metadata, keys, { clientId: config.clientId, nonce: expected.nonce, clockTolerance })
     }
     else if (expected.requireIdToken) {
@@ -243,8 +245,7 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
     const organization = isUuid(document?.active_organization) ? document.active_organization : undefined
     let actAs: ActAs | undefined
     if (expected.actAsSession !== undefined) {
-      const keys = await discovery().keys
-      if (!keys) fail('discovery', 'the issuer publishes no jwks_uri')
+      const keys = await keysOf()
       actAs = await verifyActAsToken(result.access_token, metadata, keys, {
         clientId: config.clientId, session: expected.actAsSession, organization, clockTolerance,
       })
@@ -253,8 +254,7 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
     // JWT of this issuer. A token that is not a JWT is another issuer's to read: no subject, no error.
     let accessSubject: string | undefined
     if (!verified && !actAs && looksLikeJwt(result.access_token)) {
-      const keys = await discovery().keys
-      if (!keys) fail('discovery', 'the issuer publishes no jwks_uri')
+      const keys = await keysOf()
       const claims = await verifyOrganizationToken(result.access_token, metadata, keys, {
         clientId: config.clientId, organization, clockTolerance,
       }, 'person', 'access_token_invalid', 'the access token was refused')
@@ -279,8 +279,38 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
     }
   }
 
+  /**
+   * The answer of a grant. A refusal is read first, so its fields (`refusal`, `reason`, `Retry-After`) are kept. When
+   * the keys cannot be fetched to verify an answer, the error carries the new tokens, unverified: the grant was
+   * answered and its refresh token is already rotated.
+   */
+  const tokensOf = async (response: Response, kind: 'code' | 'refresh', expected: Expected): Promise<Tokens> => {
+    if (!response.ok) throw await refusalOf(response, 'token')
+    const raw = response.clone()
+    try {
+      return await verifiedTokensOf(response, kind, expected)
+    }
+    catch (error) {
+      if (error instanceof MoonitoringAuthError && error.code === 'keys_unavailable') throw await withRotatedTokens(error, raw)
+      throw error
+    }
+  }
+
+  /** The key cache's lookup for `jose`. */
+  const keysOf = async () => {
+    const cache = await discovery().keys
+    if (!cache) fail('discovery', 'the issuer publishes no jwks_uri')
+    return cache.getKey
+  }
+
+  /** Before a grant whose answer is verified: keys missing or too old are fetched now, before anything is spent. */
+  const prepareKeys = async () => {
+    await (await discovery().keys)?.prepare()
+  }
+
   const refreshWith = async (refreshToken: string, parameters: Record<string, string>, check: RefreshOptions): Promise<Tokens> => {
     const metadata = await discovery().metadata
+    await prepareKeys()
     let response: Response
     try {
       response = await oauth.refreshTokenGrantRequest(metadata, clientOf(), authenticationOf(metadata), refreshToken, {
@@ -319,6 +349,7 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
     async handleCallback(pending, callback) {
       const metadata = await discovery().metadata
       const params = checkCallback(pending, queryOf(callback), metadata, clientOf())
+      await prepareKeys()
       let response: Response
       try {
         response = await oauth.authorizationCodeGrantRequest(
@@ -389,6 +420,35 @@ function givenMetadata(document: Record<string, unknown>, issuer: string): Provi
     fail('discovery', 'the given metadata does not announce authorization_response_iss_parameter_supported')
   }
   return checkMetadata({ ...document }, issuer)
+}
+
+interface Expected {
+  nonce?: string
+  requireIdToken: boolean
+  subject?: string
+  requireSubject?: boolean
+  actAsSession?: string
+}
+
+/** The error of keys that could not be fetched after a grant, with the grant's tokens as they came (not verified). */
+async function withRotatedTokens(error: MoonitoringAuthError, raw: Response): Promise<MoonitoringAuthError> {
+  let document: Record<string, unknown>
+  try {
+    document = await raw.json() as Record<string, unknown>
+  }
+  catch {
+    return error
+  }
+  if (typeof document?.access_token !== 'string') return error
+  const tokens: Tokens = {
+    accessToken: document.access_token,
+    ...(typeof document.refresh_token === 'string' ? { refreshToken: document.refresh_token } : {}),
+    ...(typeof document.id_token === 'string' ? { idToken: document.id_token } : {}),
+    ...(typeof document.expires_in === 'number' ? { expiresAt: Math.floor(Date.now() / 1000) + document.expires_in } : {}),
+    ...(typeof document.scope === 'string' ? { scope: document.scope } : {}),
+    ...(isUuid(document.active_organization) ? { activeOrganization: document.active_organization } : {}),
+  }
+  return new MoonitoringAuthError(error.code, error.message, undefined, undefined, {}, { cause: error.cause, tokens })
 }
 
 /** The query of the URL the browser came back to. */

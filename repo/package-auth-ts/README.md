@@ -68,15 +68,27 @@ needs.
 | `timeoutMs` | `10000` | for each call to the issuer, the whole answer included |
 | `clockTolerance` | `60` | seconds the clocks may disagree on the ID token's times |
 | `discoveryTtl` | `3600` | seconds the metadata is kept |
+| `keysMaxAge` | `600` | seconds the issuer's keys are used before a grant fetches them again (below) |
 
 **Every refusal is a `MoonitoringAuthError`** whose `code` says why: `state_mismatch`, `issuer_mismatch`,
 `missing_issuer`, `duplicate_parameter`, `access_denied`, `oauth` (with the server's `oauthError`, such as
 `invalid_grant`), `status`, `too_many_requests`, `timeout`, `unreachable`, `discovery`, `id_token_signature`,
-`id_token_expired`, `id_token_nonce`, `id_token_audience`, `act_as_*`, … No message ever carries a token, a code, a
-verifier or a secret.
+`id_token_expired`, `id_token_nonce`, `id_token_audience`, `act_as_*`, `keys_unavailable`, … No message ever carries
+a token, a code, a verifier or a secret.
 
 `safeReturnTo(path)` keeps a path of your own site and turns anything else (`//evil.example`, `https://…`) into `/`,
 so the page to return to cannot make your sign-in an open redirect.
+
+## When the keys cannot be fetched
+
+**A failing keys endpoint never costs the person their sign-in.** Before a code exchange, a refresh or a switch, keys
+missing or older than `keysMaxAge` are fetched first; if that fails the last good keys are kept, and only with no keys
+at all does the call stop, before anything is sent (the refresh token is not spent). A key the client holds is used
+however old; an unknown key fetches the keys again at most every 30 seconds. Every failure of a fetch (unreachable,
+timeout, any status, a proxy's 401 included, a body that is not a key set) is `keys_unavailable`, with the cause in
+`cause`. **When it comes after the grant was answered, the error carries the new tokens in `tokens`**, already
+rotated and not verified: keep at least their refresh token, since the one you sent is spent, and renew with it once
+the keys are back.
 
 ## Typed refusals
 
