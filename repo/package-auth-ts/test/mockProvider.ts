@@ -20,6 +20,7 @@ export const STAFF = 'staff-1'
 /** How the answer to a Log in as code is wrong. */
 export type ActAsMode
   = | 'good' | 'wrong_sid' | 'no_act' | 'wrong_client' | 'expired' | 'other_key' | 'no_act_as' | 'other_session'
+    | 'wrong_aud' | 'aud_array' | 'many_aud' | 'wrong_org' | 'no_org' | 'wrong_iss'
 
 export type IdTokenMode
   = | 'good' | 'none' | 'wrong_nonce' | 'no_nonce' | 'wrong_audience' | 'many_audiences' | 'wrong_issuer'
@@ -46,7 +47,7 @@ export interface Knobs {
   /** The headers the issuer was called with. */
   headersSeen: Headers[]
   calls: Map<string, number>
-  /** The Organization the token answers name; `undefined` for a person with several who chose none. */
+  /** The Organization the token answers name, as it is sent; `undefined` for a person with several who chose none. */
   activeOrganization?: string
   /** Refuses a switch of Organization with `organization_not_admitted`, `blocked` and a reason. */
   refuseSwitch: boolean
@@ -55,7 +56,7 @@ export interface Knobs {
   /** What the revocation endpoint answers instead of 200, as JSON. */
   revocationBody?: unknown
   actAs: ActAsMode
-  /** A person's code is answered with `act_as`, as if it were a Log in as one. */
+  /** A person's code, or a refresh, is answered with `act_as`, as if it were a Log in as one. */
   actAsOnPersonCode: boolean
 }
 
@@ -178,6 +179,12 @@ export async function createMockProvider(): Promise<MockProvider> {
     if (mode === 'no_act') delete claims.act
     if (mode === 'wrong_client') claims.client_id = 'another-app'
     if (mode === 'expired') claims.exp = now - 3600
+    if (mode === 'wrong_aud') claims.aud = 'test-app'
+    if (mode === 'aud_array') claims.aud = ['organization']
+    if (mode === 'many_aud') claims.aud = ['organization', 'test-app']
+    if (mode === 'wrong_org') claims.org = OTHER_ORGANIZATION
+    if (mode === 'no_org') delete claims.org
+    if (mode === 'wrong_iss') claims.iss = 'https://evil.example'
     const key = mode === 'other_key' ? otherKeys.privateKey : issuerKeys.privateKey
     return new SignJWT(claims).setProtectedHeader({ alg: 'ES256', kid: 'issuer-key', typ: 'at+jwt' }).sign(key)
   }

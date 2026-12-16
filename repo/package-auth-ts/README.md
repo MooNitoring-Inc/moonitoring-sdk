@@ -76,8 +76,8 @@ token endpoint, the revocation endpoint or the callback.
 | `oauthKind` | the normalized kind: `invalid_grant`, `organization_not_admitted`, `refused_while_acting_as`, …, `other` |
 | `description` | `error_description`, or the Problem's `title`: no control characters, at most 300 characters |
 | `refusal`, `reason` | why an Organization did not admit the app (`blocked`, `not_listed`, `not_installed`, `inactive`, `not_a_member`) and, with `blocked`, its reason |
-| `organization` | the Organization a Problem names |
-| `retryAfter` | with `too_many_requests`: the seconds to wait, when `Retry-After` gives them |
+| `organization` | the Organization a Problem names, kept only when it is a UUID |
+| `retryAfter` | with `too_many_requests`: the seconds to wait, when `Retry-After` is 1 to 10 digits with no sign |
 | `status` | the HTTP status; none at the callback |
 
 The message names the code and the refusal, never the text the server wrote.
@@ -85,9 +85,11 @@ The message names the code and the refusal, never the text the server wrote.
 ## Organizations
 
 **The tokens work in one Organization**: `tokens.activeOrganization`, absent when the person has several and chose
-none. A refresh keeps it. `switchOrganization(refreshToken, organizationId)` moves to another: it is a refresh with
-`organization_id`, so the refresh token rotates and a new ID token is verified. An id that is not a UUID is a
-`configuration` error and nothing is sent. A refusal is `oauth` with `oauthKind: 'organization_not_admitted'` and its
+none. **An Organization id is a UUID** (36 characters, hexadecimal digits in either case, dashes at 8, 13, 18 and 23):
+an `active_organization` that is not one is dropped, as if absent. A refresh keeps it.
+`switchOrganization(refreshToken, organizationId)` moves to another: it is a refresh with `organization_id`, so the
+refresh token rotates and a new ID token is verified. An id that is not a UUID is a `configuration` error and nothing
+is sent. A refusal is `oauth` with `oauthKind: 'organization_not_admitted'` and its
 `refusal`; the old refresh token still works.
 
 ## Log in as
@@ -102,8 +104,9 @@ const { url, pending } = await client.createAuthorizationRequest({ actAs: sessio
 
 The browser goes to the Console with PKCE and a `state` only: no scope, no nonce. The callback accepts an answer with
 no `iss`, since the Console sends none, and the answer must carry the same session (`act_as_missing`,
-`act_as_session_mismatch`). The access token is verified against the issuer's keys like an ID token (`iss`, `exp`, its
-`sid`, `client_id`, `sub` and `act.sub`; else `act_as_invalid_token`). `tokens.actAs` is then `{ session, subject,
+`act_as_session_mismatch`). The access token is verified against the issuer's keys like an ID token (`iss`, `exp`, `aud`
+`organization`, `org` the answer's active Organization, its `sid`, `client_id`, `sub` and `act.sub`; else
+`act_as_invalid_token`). `tokens.actAs` is then `{ session, subject,
 actor, endsAt }`. **There is no refresh token and no ID token**: the session ends at `endsAt`, or when the app
 revokes the access token (`revoke(accessToken, 'access_token')`). A person's sign-in answered as a Log in as is
 `act_as_unexpected`; a session that is not a UUID is `act_as_invalid_session`.
@@ -112,7 +115,10 @@ revokes the access token (`revoke(accessToken, 'access_token')`). A person's sig
 
 **`headers` may be a function**, a `HeaderSource`, asked before every call to the issuer (discovery, keys, token,
 revocation, userinfo). Its headers win over static ones of the same name, and what it throws reaches you as it was
-thrown. The package has no code for any gate in particular:
+thrown. **`Authorization`, `Host`, `Content-Length` and `Content-Type` are the client's own**: a fixed header with one
+of these names is a `configuration` error when the client is made, and one from a header source is refused on that
+call, before anything is sent. A gate's credential goes in `Proxy-Authorization`. The package has no code for any gate
+in particular:
 
 ```ts
 const client = createMoonitoringClient({
@@ -123,7 +129,8 @@ const client = createMoonitoringClient({
 
 **`metadata` gives the issuer's metadata instead of discovering it**, for a server that reaches the endpoints at an
 address of its own while the tokens keep the public issuer. It is checked like a discovered document (the
-configured issuer, PKCE `S256`, https endpoints), once, and the keys come from its `jwks_uri`. No discovery call is
+configured issuer, PKCE `S256`, https endpoints), once, and the keys come from its `jwks_uri`. It must also announce
+`authorization_response_iss_parameter_supported: true`, so the callback's `iss` is always checked; else `discovery`. No discovery call is
 made.
 
 ## Keeping the sign-in and the session

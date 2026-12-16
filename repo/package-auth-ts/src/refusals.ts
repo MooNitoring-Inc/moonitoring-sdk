@@ -1,4 +1,5 @@
 import { MoonitoringAuthError, safeOAuthError, type OAuthErrorKind, type RefusalDetails } from './errors.ts'
+import { isUuid } from './uuid.ts'
 
 const KINDS = new Set<OAuthErrorKind>([
   'invalid_request',
@@ -32,18 +33,13 @@ function cleanText(value: unknown): string | undefined {
   return text === '' ? undefined : text
 }
 
-/** An Organization id: at most 64 printable characters, else `undefined`. */
-function cleanOrganization(value: unknown): string | undefined {
-  return typeof value === 'string' && /^[\x20-\x7E]{1,64}$/.test(value) ? value : undefined
-}
-
 function detailsOf(code: string, description: unknown, fields: { refusal?: unknown, reason?: unknown, organization?: unknown }): RefusalDetails {
   return {
     oauthKind: oauthKindOf(code),
     description: cleanText(description),
     refusal: safeOAuthError(fields.refusal),
     reason: cleanText(fields.reason),
-    organization: cleanOrganization(fields.organization),
+    organization: isUuid(fields.organization) ? fields.organization : undefined,
   }
 }
 
@@ -78,8 +74,8 @@ export function callbackRefusal(query: URLSearchParams): MoonitoringAuthError | 
 export async function refusalOf(response: Response, endpoint: string): Promise<MoonitoringAuthError> {
   const status = response.status
   if (status === 429) {
-    const header = response.headers.get('retry-after')?.trim()
-    const retryAfter = header !== undefined && /^\d{1,10}$/.test(header) ? Number(header) : undefined
+    const header = response.headers.get('retry-after')
+    const retryAfter = header !== null && /^\d{1,10}$/.test(header) ? Number(header) : undefined
     return new MoonitoringAuthError(
       'too_many_requests', `the ${endpoint} endpoint answered with status 429: too many requests`, undefined, status, { retryAfter },
     )

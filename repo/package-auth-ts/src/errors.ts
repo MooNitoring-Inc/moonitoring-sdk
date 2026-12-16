@@ -65,7 +65,7 @@ export interface RefusalDetails {
   refusal?: string
   /** The reason of a `blocked` refusal, as the Organization wrote it. */
   reason?: string
-  /** The Organization a Problem names. */
+  /** The Organization a Problem names, when it is a UUID. */
   organization?: string
   /** With `too_many_requests`: the seconds to wait, when the issuer said. */
   retryAfter?: number

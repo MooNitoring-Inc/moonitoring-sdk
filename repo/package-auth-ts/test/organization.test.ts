@@ -1,5 +1,7 @@
 /** The active Organization and its switch, the header source and metadata given by the app. */
 import { beforeEach, describe, expect, it } from 'vitest'
+import headerNames from '../../../testdata/headers.json' with { type: 'json' }
+import organizationIds from '../../../testdata/organization-ids.json' with { type: 'json' }
 import { createMockProvider, ISSUER, ORGANIZATION, OTHER_ORGANIZATION, SUBJECT, type MockProvider } from './mockProvider.ts'
 import { clientOf, refusal, signIn } from './support.ts'
 
@@ -27,10 +29,28 @@ describe('the active Organization', () => {
     expect((await refusal(client.switchOrganization(switched.refreshToken!, ORGANIZATION, { expectedSubject: SUBJECT }))).code).toBe('subject_mismatch')
   })
 
-  it.each(['not-a-uuid', `${ORGANIZATION}x`, ORGANIZATION.replaceAll('-', '_'), ''])('refuses the id %s and sends nothing', async (id) => {
+  it.each(organizationIds.invalid)('refuses the id %j and sends nothing', async (id) => {
     const client = clientOf(provider)
     expect((await refusal(client.switchOrganization('refresh-0', id))).code).toBe('configuration')
     expect(provider.knobs.calls.get('/token')).toBeUndefined()
+  })
+
+  it.each(organizationIds.valid)('switches to the id %s', async (id) => {
+    const client = clientOf(provider)
+    const tokens = await signIn(provider, client)
+    expect((await client.switchOrganization(tokens.refreshToken!, id)).activeOrganization).toBe(id)
+  })
+
+  it.each(organizationIds.invalid)('drops an active Organization %j that is not a UUID', async (id) => {
+    provider.knobs.activeOrganization = id
+    const tokens = await signIn(provider, clientOf(provider))
+    expect(tokens.activeOrganization).toBeUndefined()
+    expect('activeOrganization' in tokens).toBe(false)
+  })
+
+  it.each(organizationIds.valid)('keeps the active Organization %s', async (id) => {
+    provider.knobs.activeOrganization = id
+    expect((await signIn(provider, clientOf(provider))).activeOrganization).toBe(id)
   })
 
   it('keeps the chain\'s own Organization on a plain refresh', async () => {
@@ -38,6 +58,29 @@ describe('the active Organization', () => {
     const tokens = await signIn(provider, client)
     const switched = await client.switchOrganization(tokens.refreshToken!, OTHER_ORGANIZATION)
     expect((await client.refresh(switched.refreshToken!)).activeOrganization).toBe(OTHER_ORGANIZATION)
+  })
+})
+
+describe('header names', () => {
+  it.each(headerNames.refused)('refuses the fixed header %s when the client is made', (name) => {
+    expect(() => clientOf(provider, { headers: { [name]: 'value' } })).toThrow(expect.objectContaining({
+      code: 'configuration', message: expect.stringContaining('Proxy-Authorization'),
+    }))
+  })
+
+  it.each(headerNames.refused)('refuses the header %s from a header source, and sends nothing', async (name) => {
+    const client = clientOf(provider, { headers: () => ({ [name]: 'secret-header-value' }) })
+    const error = await refusal(client.discover())
+    expect(error.code).toBe('configuration')
+    expect(error.message).toContain('Proxy-Authorization')
+    expect(error.message).not.toContain('secret-header-value')
+    expect(provider.knobs.calls.size).toBe(0)
+  })
+
+  it.each(headerNames.accepted)('sends the header %s, fixed or from a header source', async (name) => {
+    await clientOf(provider, { headers: { [name]: 'fixed' } }).discover()
+    await clientOf(provider, { headers: async () => ({ [name]: 'source' }) }).discover()
+    expect(provider.knobs.headersSeen.map(headers => headers.get(name))).toEqual(['fixed', 'source'])
   })
 })
 
@@ -114,6 +157,14 @@ describe('metadata given by the app', () => {
     expect(provider.knobs.calls.get('/.well-known/openid-configuration')).toBeUndefined()
     expect(provider.knobs.calls.get('/.well-known/oauth-authorization-server')).toBeUndefined()
     expect(provider.knobs.calls.get('/jwks')).toBe(1)
+  })
+
+  it('is refused when it does not announce the iss of the callback', async () => {
+    const client = clientOf(provider, { metadata: { ...document(), authorization_response_iss_parameter_supported: false } })
+    expect((await refusal(client.discover())).code).toBe('discovery')
+    const { authorization_response_iss_parameter_supported: _, ...without } = document()
+    expect((await refusal(clientOf(provider, { metadata: without }).discover())).code).toBe('discovery')
+    expect(provider.knobs.calls.size).toBe(0)
   })
 
   it('is refused when it names another issuer', async () => {

@@ -82,9 +82,25 @@ describe('the callback', () => {
     ['wrong_client', 'act_as_invalid_token'],
     ['expired', 'act_as_invalid_token'],
     ['other_key', 'act_as_invalid_token'],
+    ['wrong_iss', 'act_as_invalid_token'],
+    ['wrong_aud', 'act_as_invalid_token'],
+    ['many_aud', 'act_as_invalid_token'],
+    ['wrong_org', 'act_as_invalid_token'],
+    ['no_org', 'act_as_invalid_token'],
   ])('refuses an answer: %s', async (mode, code) => {
     provider.knobs.actAs = mode
     expect((await refusal(actAs())).code).toBe(code)
+  })
+
+  it('accepts an audience given as an array of organization alone', async () => {
+    provider.knobs.actAs = 'aud_array'
+    await expect(actAs()).resolves.toMatchObject({ actAs: { session: SESSION } })
+  })
+
+  it('refuses a renewal answered with act_as', async () => {
+    const tokens = await signIn(provider, client)
+    provider.knobs.actAsOnPersonCode = true
+    expect((await refusal(client.refresh(tokens.refreshToken!))).code).toBe('act_as_unexpected')
   })
 
   it('refuses a Log in as answer to a person\'s sign-in', async () => {

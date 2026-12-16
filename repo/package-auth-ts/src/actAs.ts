@@ -17,11 +17,6 @@ export interface ActAs {
   endsAt: number
 }
 
-/** Whether `value` looks like a UUID: 36 characters, hex digits with dashes at 8, 13, 18 and 23. */
-export function isUuid(value: unknown): value is string {
-  return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
-}
-
 /** The Console's `/act-as/authorize` address: absolute, https, or http on a loopback address for a loopback issuer. */
 export function checkActAsEndpoint(endpoint: string, issuer: string): string {
   let url: URL
@@ -54,14 +49,14 @@ export function checkActAsAnswer(answer: unknown, session: string | undefined): 
 
 /**
  * Verifies the access token of a Log in as session like an ID token, as an access token: the signature with the
- * issuer's keys (the same algorithms), `iss`, `exp` and `nbf` with the clock tolerance, no audience; then `sid` (the
- * session), `client_id` (this client), `sub` and `act.sub`. Any failure of the token is `act_as_invalid_token`.
+ * issuer's keys (the same algorithms), `iss`, `exp` and `nbf` with the clock tolerance; then `aud` (`organization`),
+ * `org` (the answer's active Organization), `sid` (the session), `client_id` (this client), `sub` and `act.sub`. Any failure of the token is `act_as_invalid_token`.
  */
 export async function verifyActAsToken(
   token: string,
   metadata: ProviderMetadata,
   keys: JWTVerifyGetKey,
-  expected: { clientId: string, session: string, clockTolerance: number },
+  expected: { clientId: string, session: string, organization: string | undefined, clockTolerance: number },
 ): Promise<ActAs> {
   const algorithms = acceptedAlgorithms(metadata)
   let payload: JWTPayload
@@ -81,10 +76,13 @@ export async function verifyActAsToken(
     if (error instanceof errors.JWKSTimeout) fail('timeout', 'the issuer\'s keys did not arrive in time')
     fail('act_as_invalid_token', 'the Log in as access token was refused')
   }
-  const claims = payload as JWTPayload & { sid?: unknown, client_id?: unknown, act?: { sub?: unknown } }
+  const claims = payload as JWTPayload & { sid?: unknown, client_id?: unknown, org?: unknown, act?: { sub?: unknown } }
   const actor = claims.act?.sub
+  const audience = Array.isArray(claims.aud) && claims.aud.length === 1 ? claims.aud[0] : claims.aud
   if (
-    claims.sid !== expected.session
+    audience !== 'organization'
+    || expected.organization === undefined || claims.org !== expected.organization
+    || claims.sid !== expected.session
     || claims.client_id !== expected.clientId
     || typeof claims.sub !== 'string' || claims.sub === ''
     || typeof actor !== 'string' || actor === ''

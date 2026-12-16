@@ -1,14 +1,15 @@
 import { createRemoteJWKSet, customFetch as joseFetch, type JWTVerifyGetKey } from 'jose'
 import * as oauth from 'oauth4webapi'
-import { checkActAsAnswer, checkActAsEndpoint, isUuid, verifyActAsToken, type ActAs } from './actAs.ts'
+import { checkActAsAnswer, checkActAsEndpoint, verifyActAsToken, type ActAs } from './actAs.ts'
 import { actAsAuthorizationRequest, authorizationRequest, checkCallback, type PendingAuthorization } from './authorization.ts'
 import { checkMetadata, discover, type ProviderMetadata } from './discovery.ts'
 import { isLoopback, resolveIssuer, type MoonitoringEnvironment } from './environment.ts'
 import { fail } from './errors.ts'
-import { guardedFetch, type Fetch, type HeaderSource } from './http.ts'
+import { checkHeaders, guardedFetch, type Fetch, type HeaderSource } from './http.ts'
 import { verifyIdToken, type IdTokenClaims } from './idToken.ts'
 import { fromOAuth } from './oauthErrors.ts'
 import { refusalOf } from './refusals.ts'
+import { isUuid } from './uuid.ts'
 
 const DEFAULT_SCOPES = ['openid', 'profile', 'email']
 /** Every answer of `access` comes within ten seconds; a call that hangs must never hold a request longer. */
@@ -127,7 +128,9 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
   const clockTolerance = config.clockTolerance ?? DEFAULT_CLOCK_TOLERANCE_SECONDS
   const ttl = config.discoveryTtl ?? DEFAULT_DISCOVERY_TTL_SECONDS
   const base: Fetch = config.fetch ?? ((input, init) => globalThis.fetch(input, init))
-  const fetcher = guardedFetch(base, timeoutMs, config.headers ?? {})
+  const headers = config.headers ?? {}
+  // Fixed headers are checked now; a header source's, on each call.
+  const fetcher = guardedFetch(base, timeoutMs, typeof headers === 'function' ? headers : checkHeaders({ ...headers }))
   const actAsEndpoint = config.actAsEndpoint === undefined ? undefined : checkActAsEndpoint(config.actAsEndpoint, issuer)
   const options = {
     [oauth.customFetch]: fetcher,
@@ -139,7 +142,7 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
     const now = Date.now() / 1000
     if (discovered && now < discovered.until) return discovered
     const metadata = config.metadata
-      ? Promise.resolve().then(() => checkMetadata({ ...config.metadata }, issuer))
+      ? Promise.resolve().then(() => givenMetadata(config.metadata!, issuer))
       : discover(issuer, options)
     const keys = metadata.then(found => found.jwks_uri
       ? createRemoteJWKSet(new URL(found.jwks_uri), {
@@ -222,15 +225,16 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
       fail('subject_mismatch', 'the ID token is about another subject')
     }
     checkActAsAnswer(document?.act_as, expected.actAsSession)
+    // Only a UUID is an Organization id; anything else is dropped, as if absent.
+    const organization = isUuid(document?.active_organization) ? document.active_organization : undefined
     let actAs: ActAs | undefined
     if (expected.actAsSession !== undefined) {
       const keys = await discovery().keys
       if (!keys) fail('discovery', 'the issuer publishes no jwks_uri')
       actAs = await verifyActAsToken(result.access_token, metadata, keys, {
-        clientId: config.clientId, session: expected.actAsSession, clockTolerance,
+        clientId: config.clientId, session: expected.actAsSession, organization, clockTolerance,
       })
     }
-    const organization = document?.active_organization
     return {
       accessToken: result.access_token,
       refreshToken: result.refresh_token,
@@ -238,7 +242,7 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
       expiresAt: typeof result.expires_in === 'number' ? Math.floor(Date.now() / 1000) + result.expires_in : undefined,
       scope: result.scope,
       claims: verified?.claims,
-      ...(typeof organization === 'string' ? { activeOrganization: organization } : {}),
+      ...(organization !== undefined ? { activeOrganization: organization } : {}),
       ...(actAs ? { actAs } : {}),
     }
   }
@@ -342,6 +346,17 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
       return info as Record<string, unknown>
     },
   }
+}
+
+/**
+ * Metadata given by the app: checked like a discovered document, and it must announce the `iss` of the callback
+ * (RFC 9207), so a mix-up between issuers is caught.
+ */
+function givenMetadata(document: Record<string, unknown>, issuer: string): ProviderMetadata {
+  if (document.authorization_response_iss_parameter_supported !== true) {
+    fail('discovery', 'the given metadata does not announce authorization_response_iss_parameter_supported')
+  }
+  return checkMetadata({ ...document }, issuer)
 }
 
 /** The query of the URL the browser came back to. */

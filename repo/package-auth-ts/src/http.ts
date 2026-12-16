@@ -13,6 +13,22 @@ export type Fetch = (input: string, init?: RequestInit) => Promise<Response>
  */
 export type HeaderSource = () => Record<string, string> | Promise<Record<string, string>>
 
+/** Headers the client sets itself: a fixed header or a header source may not set them. */
+const OWN_HEADERS = new Set(['authorization', 'host', 'content-length', 'content-type'])
+
+/**
+ * Refuses a header the client sets itself (`Authorization`, `Host`, `Content-Length`, `Content-Type`, in any case):
+ * a gate's credential goes in `Proxy-Authorization`. The message names the header, never its value.
+ */
+export function checkHeaders(headers: Record<string, string>): Record<string, string> {
+  for (const name of Object.keys(headers)) {
+    if (OWN_HEADERS.has(name.toLowerCase())) {
+      fail('configuration', `the header ${name} is set by the client itself; a gate's credential goes in Proxy-Authorization`)
+    }
+  }
+  return headers
+}
+
 /** Statuses whose answer has no body: a `Response` cannot be built with one. */
 const NULL_BODY = new Set([101, 204, 205, 304])
 
@@ -26,8 +42,9 @@ export function isCallerError(error: unknown): boolean {
 
 async function headersOf(source: Record<string, string> | HeaderSource): Promise<Record<string, string>> {
   if (typeof source !== 'function') return source
+  let headers: Record<string, string>
   try {
-    return await source()
+    headers = await source()
   }
   catch (error) {
     // A value that is not an object cannot be marked; it becomes an Error that names nothing it held.
@@ -35,6 +52,8 @@ async function headersOf(source: Record<string, string> | HeaderSource): Promise
     callerErrors.add(marked)
     throw marked
   }
+  // Checked for each call, before anything is sent.
+  return checkHeaders(headers)
 }
 
 /**
