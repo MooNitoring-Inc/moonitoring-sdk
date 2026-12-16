@@ -33,6 +33,11 @@ interface SessionData {
   actAs?: { session: string, actor: string, endsAt: number }
   /** The app's own small slot, JSON; kept across renewals, never sent to the page. */
   appData?: unknown
+  /**
+   * Whether the person came from the access token (no ID token at the sign-in): a renewal must then name them again.
+   * Absent in older cookies, which keep the older rule.
+   */
+  subjectFromAccessToken?: boolean
 }
 
 /** The largest sealed session cookie: browsers keep cookies of up to 4096 bytes, name and attributes included. */
@@ -50,6 +55,7 @@ const NO_SESSION: { [K in keyof Required<SessionData>]: undefined } = {
   activeOrganization: undefined,
   actAs: undefined,
   appData: undefined,
+  subjectFromAccessToken: undefined,
 }
 
 interface SignInData {
@@ -102,7 +108,8 @@ function refusalData(error: MoonitoringAuthError): Record<string, string> {
 /** Refusals of a renewal that end the session: the refresh token is spent or refused. */
 function endsSession(error: unknown): error is MoonitoringAuthError {
   return error instanceof MoonitoringAuthError
-    && (error.code === 'oauth' || error.code === 'subject_mismatch' || error.code.startsWith('id_token') || error.code.startsWith('act_as'))
+    && (error.code === 'oauth' || error.code === 'subject_mismatch' || error.code === 'access_token_invalid'
+      || error.code.startsWith('id_token') || error.code.startsWith('act_as'))
 }
 
 export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): AuthHandlers {
@@ -119,6 +126,16 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
     cookie,
   }
   const sessionOf = (event: H3Event) => useSession<SessionData>(event, sessionConfig)
+
+  /**
+   * Fails loudly when the session no longer fits in its cookie (larger tokens after a renewal, say): the session is
+   * cleared and a `configuration` error thrown, rather than a cookie the browser would drop without a word.
+   */
+  const ensureFits = async (event: H3Event) => {
+    if ((await sealSession(event, sessionConfig)).length <= MAX_SEALED_SESSION) return
+    await (await sessionOf(event)).clear()
+    throw new MoonitoringAuthError('configuration', 'the session is too large for its cookie')
+  }
   const signInOf = (event: H3Event) => useSession<SignInData>(event, {
     name: `${name}-signin`,
     password: config.sessionPassword,
@@ -163,7 +180,7 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
     }
     let tokens: Tokens
     try {
-      tokens = await auth.refresh(data.refreshToken, data.user.sub)
+      tokens = await auth.refresh(data.refreshToken, { expectedSubject: data.user.sub, requireSubject: data.subjectFromAccessToken === true })
     }
     catch (error) {
       // A refused renewal (revoked, expired, reused, no longer admitted) ends the session; anything else is passed on.
@@ -180,6 +197,7 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
       expiresAt: tokens.expiresAt,
       activeOrganization: tokens.activeOrganization,
     })
+    await ensureFits(event)
     return tokens.accessToken
   }
 
@@ -263,6 +281,7 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
           user: { sub: subject },
           activeOrganization: tokens.activeOrganization,
         })
+        await ensureFits(event)
         await sendRedirect(event, safeReturnTo(returnTo), 302)
         return
       }
@@ -276,7 +295,9 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
         expiresAt: tokens.expiresAt,
         user: { sub: subject!, name: claims?.name, email: claims?.email, picture: claims?.picture },
         activeOrganization: tokens.activeOrganization,
+        subjectFromAccessToken: claims ? undefined : true,
       })
+      await ensureFits(event)
       await sendRedirect(event, safeReturnTo(returnTo), 302)
     },
 
@@ -303,7 +324,10 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
       if (!data.refreshToken) throw createError({ statusCode: 409, statusMessage: 'This session cannot switch.' })
       let tokens: Tokens
       try {
-        tokens = await auth.switchOrganization(data.refreshToken, organizationId, data.user.sub)
+        tokens = await auth.switchOrganization(data.refreshToken, organizationId, {
+          expectedSubject: data.user.sub,
+          requireSubject: data.subjectFromAccessToken === true,
+        })
       }
       catch (error) {
         if (error instanceof MoonitoringAuthError) {
@@ -332,6 +356,7 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
         expiresAt: tokens.expiresAt,
         activeOrganization: tokens.activeOrganization,
       })
+      await ensureFits(event)
       return { activeOrganization: tokens.activeOrganization ?? null }
     },
 

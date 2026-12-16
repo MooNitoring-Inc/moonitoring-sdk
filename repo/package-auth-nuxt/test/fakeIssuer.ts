@@ -63,6 +63,8 @@ export interface FakeIssuer {
     actAsOnPersonCode: boolean
     /** The access token of a person's sign-in or renewal, instead of `access-<n>`. */
     accessToken?: string
+    /** A switch leaves `activeOrganization` as the knob says, instead of the Organization asked for. */
+    fixedOrganization?: boolean
   }
   /** The Console's address of Log in as, on this server (which never answers it: `authorizeActAs` does). */
   actAsEndpoint: string
@@ -227,6 +229,12 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
               act_as: { session: issued.session, ends_at: new Date(endsAt * 1000).toISOString() },
             }
             if (knobs.actAs === 'no_act_as') delete answer.act_as
+            if (knobs.accessToken !== undefined) {
+              // A token of the shared fixture, with the answer's Organization of the knobs.
+              answer.access_token = knobs.accessToken
+              delete answer.active_organization
+              if (knobs.activeOrganization !== undefined) answer.active_organization = knobs.activeOrganization
+            }
             return json(200, answer)
           }
           nonce = issued.nonce
@@ -242,7 +250,7 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
               reason: 'Only insurance brokers',
             })
           }
-          if (organization !== null) knobs.activeOrganization = organization
+          if (organization !== null && !knobs.fixedOrganization) knobs.activeOrganization = organization
           knobs.refreshCounter += 1
         }
         else {

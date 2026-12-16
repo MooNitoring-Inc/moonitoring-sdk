@@ -24,7 +24,7 @@
     "build": "nuxt-module-build prepare && nuxt-module-build build",
     "prepare:types": "nuxt-module-build prepare",
     "typecheck": "nuxt-module-build prepare && vue-tsc --noEmit -p tsconfig.json",
-    "test": "vitest run",
+    "test": "pnpm --filter @moonitoring/auth build && nuxt-module-build prepare && vitest run",
     "dev:playground": "nuxi dev playground",
     "build:playground": "nuxi build playground"
   },

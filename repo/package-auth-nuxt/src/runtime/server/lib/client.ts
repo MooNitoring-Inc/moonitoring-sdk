@@ -5,6 +5,7 @@ import {
   type MoonitoringEnvironment,
   type PendingAuthorization,
   type ProviderMetadata,
+  type RefreshOptions,
   type Tokens,
 } from '@moonitoring/auth'
 
@@ -40,9 +41,9 @@ export interface MoonitoringAuth {
   metadata(): Promise<ProviderMetadata>
   authorizationRequest(options?: { prompt?: string, loginHint?: string, params?: Record<string, string>, actAs?: string }): Promise<{ url: string, pending: PendingAuthorization }>
   finishSignIn(pending: PendingAuthorization, query: URLSearchParams): Promise<Tokens>
-  /** A renewal; with `subject`, tokens about anyone else are refused (`subject_mismatch`). */
-  refresh(refreshToken: string, subject?: string): Promise<Tokens>
-  switchOrganization(refreshToken: string, organizationId: string, subject?: string): Promise<Tokens>
+  /** A renewal; tokens about anyone else, or (with `requireSubject`) about nobody, are refused (`subject_mismatch`). */
+  refresh(refreshToken: string, options?: RefreshOptions): Promise<Tokens>
+  switchOrganization(refreshToken: string, organizationId: string, options?: RefreshOptions): Promise<Tokens>
   revoke(token: string, hint?: 'refresh_token' | 'access_token'): Promise<void>
   userinfo(accessToken: string, subject?: string): Promise<Record<string, unknown>>
 }
@@ -67,9 +68,8 @@ export function createMoonitoringAuth(config: AuthConfig, fetcher?: Fetch): Moon
     metadata: () => client.discover(),
     authorizationRequest: options => client.createAuthorizationRequest(options),
     finishSignIn: (pending, query) => client.handleCallback(pending, query),
-    refresh: (refreshToken, subject) => client.refresh(refreshToken, { expectedSubject: subject }),
-    switchOrganization: (refreshToken, organizationId, subject) =>
-      client.switchOrganization(refreshToken, organizationId, { expectedSubject: subject }),
+    refresh: (refreshToken, options) => client.refresh(refreshToken, options),
+    switchOrganization: (refreshToken, organizationId, options) => client.switchOrganization(refreshToken, organizationId, options),
     revoke: (token, hint) => client.revoke(token, hint),
     userinfo: (accessToken, subject) => client.userinfo(accessToken, subject),
   }

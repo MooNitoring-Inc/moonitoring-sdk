@@ -67,7 +67,9 @@ the cookie too large for a browser is refused.
 
 **`scopes: []` asks for Organization access only**: no `scope`, no `nonce`, no ID token. The session's `user` is
 then `{ sub }` from the access token, verified as this issuer's Organization token; a sign-in that gives no subject is
-refused (400). A renewal about another person ends the session.
+refused (400). A renewal or a switch about another person, about nobody, or with an access token that is not valid
+ends the session (401 for a switch). A renewal or switch that makes the session too large for its cookie ends it too,
+with a `configuration` error, rather than a cookie the browser would drop.
 
 ## Routes
 
@@ -130,11 +132,12 @@ the issuer at an address of its own: it is checked like a discovered document, m
 
 ## A dev issuer in Docker
 
-**Plain http is allowed only on this computer** (`127.0.0.1`, `::1`, `localhost`). For a dev issuer in Docker or on
-another machine, run a relay on `127.0.0.1` where the app runs, such as `socat
+**Plain http is allowed only on this computer** (`127.0.0.1`, `::1`, `localhost`). For a dev issuer in Docker **on the
+same machine** (the developer's computer), run a relay on `127.0.0.1` where the app runs, such as `socat
 TCP-LISTEN:8100,fork,reuseaddr,bind=127.0.0.1 TCP:host.docker.internal:8100` in the app container's network
 namespace, and set `issuer: 'http://127.0.0.1:8100'`, which must be the `iss` the dev issuer writes. Or give its
-`metadata`, whose endpoints must then be on the loopback too.
+`metadata`, whose endpoints must then be on the loopback too. **The relay is for one machine only**: an issuer on
+another machine is reached over `https` (TLS), never through a relay across a network.
 
 ## Layout
 

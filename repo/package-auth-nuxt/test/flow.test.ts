@@ -523,6 +523,8 @@ function claimsOf(changes: Record<string, unknown> = {}): Record<string, unknown
   const fill = (value: unknown): unknown => {
     if (value === '$issuer') return fake.issuer
     if (value === '$client_id') return CLIENT_ID
+    if (value === '$session') return SESSION
+    if (value === '$null') return null
     if (value === '$now') return now
     const match = typeof value === 'string' ? /^\$now([+-])(\d+)$/.exec(value) : null
     return match ? now + (match[1] === '+' ? 1 : -1) * Number(match[2]) : value
@@ -560,6 +562,90 @@ describe('Organization access only', () => {
       expect(await errorCode(callback)).toBe(entry.expect === 'invalid' ? 'access_token_invalid' : undefined)
       expect(await session()).toEqual(SIGNED_OUT)
     }
+  })
+
+  const named = accessTokens.cases.map(entry => [entry.name, entry] as const)
+  type Entry = typeof accessTokens.cases[number]
+
+  /** The next token answer: the case's access token and active Organization. */
+  async function answerWith(entry: Entry) {
+    const claims = claimsOf('claims' in entry ? entry.claims as Record<string, unknown> : {})
+    fake.knobs.accessToken = 'opaque' in entry ? entry.opaque : await fake.sign(claims, 'signed_by' in entry ? 'other' : 'issuer')
+    fake.knobs.activeOrganization = entry.active_organization ?? undefined
+  }
+
+  /** A session from the first, good case, whose token is renewed at once. */
+  async function signedIn() {
+    fake.knobs.expiresIn = 30
+    await answerWith(accessTokens.cases[0]!)
+    expect((await signIn()).status).toBe(302)
+  }
+
+  // A renewal or a switch that names nobody (an opaque token) ends a session whose person came from the access token.
+  it.each(named)('at a renewal: %s', async (_, entry) => {
+    await signedIn()
+    await answerWith(entry)
+    const token = ((await (await browse('/api/token')).json()) as { token: string | null }).token
+    if (entry.expect === 'subject') {
+      expect(token).toBe(fake.knobs.accessToken)
+      expect((await session()).user).toEqual({ sub: entry.subject })
+    }
+    else {
+      expect(token).toBeNull()
+      expect(await session()).toEqual(SIGNED_OUT)
+    }
+  })
+
+  it.each(named)('at a switch: %s', async (_, entry) => {
+    await signedIn()
+    fake.knobs.expiresIn = 900
+    await answerWith(entry)
+    fake.knobs.fixedOrganization = true
+    const answer = await switchTo(OTHER_ORGANIZATION)
+    if (entry.expect === 'subject') {
+      expect(answer.status).toBe(200)
+      expect(await answer.json()).toEqual({ activeOrganization: entry.active_organization })
+    }
+    else {
+      expect(answer.status).toBe(401)
+      expect(await errorCode(answer)).toBe(entry.expect === 'invalid' ? 'access_token_invalid' : 'subject_mismatch')
+      expect(await session()).toEqual(SIGNED_OUT)
+    }
+  })
+
+  it.each(accessTokens.act_as_cases.map(entry => [entry.name, entry] as const))('through Log in as: %s', async (_, entry) => {
+    await restart({ scopes: [], actAsEndpoint: fake.actAsEndpoint })
+    fake.knobs.accessToken = await fake.sign(claimsOf(entry.claims as Record<string, unknown>))
+    fake.knobs.activeOrganization = entry.active_organization ?? undefined
+    const callback = await actAs()
+    if (entry.expect === 'act_as') {
+      expect(callback.status).toBe(302)
+      expect(await session()).toMatchObject({ user: { sub: SUBJECT }, activeOrganization: entry.active_organization, actAs: { actor: entry.actor } })
+    }
+    else {
+      expect(callback.status).toBe(400)
+      expect(await errorCode(callback)).toBe('act_as_invalid_token')
+    }
+  })
+
+  it.each([
+    ['an expired token', { exp: '$now-3600' }],
+    ['a token of another Organization', { org: OTHER_ORGANIZATION }],
+  ])('ends the session on a renewal or a switch answered with %s', async (_, changes) => {
+    await signedIn()
+    fake.knobs.accessToken = await fake.sign(claimsOf(changes))
+    expect(await (await browse('/api/token')).json()).toEqual({ token: null })
+    expect(await session()).toEqual(SIGNED_OUT)
+    await signedIn()
+    fake.knobs.expiresIn = 900
+    await answerWith(accessTokens.cases[0]!)
+    await browse('/api/token')
+    fake.knobs.accessToken = await fake.sign(claimsOf(changes))
+    fake.knobs.fixedOrganization = true
+    const answer = await switchTo(OTHER_ORGANIZATION)
+    expect(answer.status).toBe(401)
+    expect(await errorCode(answer)).toBe('access_token_invalid')
+    expect(await session()).toEqual(SIGNED_OUT)
   })
 
   it('ends the session when a renewal names another person', async () => {
@@ -623,5 +709,41 @@ describe('the app\'s data', () => {
   it('opens a session sealed before the app data existed', async () => {
     await browse('/test/old-session')
     expect(await (await browse('/api/app-data')).json()).toEqual({ data: null })
+  })
+})
+
+describe('a renewal that names nobody', () => {
+  it('is accepted for a session whose person came from the ID token', async () => {
+    fake.knobs.expiresIn = 30
+    await signIn()
+    fake.knobs.idToken = 'none'
+    fake.knobs.accessToken = 'an-opaque-token'
+    expect(await (await browse('/api/token')).json()).toEqual({ token: 'an-opaque-token' })
+    expect((await session()).user).toMatchObject({ sub: SUBJECT })
+  })
+
+  it('is accepted for a session sealed before the rule existed', async () => {
+    await browse('/test/old-session')
+    fake.knobs.idToken = 'none'
+    fake.knobs.accessToken = 'an-opaque-token'
+    // The old session's token expires in 900 s: switch, which renews at once.
+    expect((await switchTo(OTHER_ORGANIZATION)).status).toBe(200)
+  })
+})
+
+describe('the size of the session', () => {
+  it('ends a session that a renewal makes too large for its cookie, loudly', async () => {
+    fake.knobs.expiresIn = 30
+    await signIn()
+    fake.knobs.accessToken = 'x'.repeat(4000)
+    expect((await browse('/api/token')).status).toBe(500)
+    expect(await session()).toEqual(SIGNED_OUT)
+  })
+
+  it('ends a session that a switch makes too large', async () => {
+    await signIn()
+    fake.knobs.accessToken = 'x'.repeat(4000)
+    expect((await switchTo(OTHER_ORGANIZATION)).status).toBe(500)
+    expect(await session()).toEqual(SIGNED_OUT)
   })
 })
