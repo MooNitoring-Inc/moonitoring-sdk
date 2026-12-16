@@ -384,6 +384,9 @@ async fn token(
                 fake.knobs().active_organization = Some(asked);
             }
             fake.knobs().refresh_counter += 1;
+            if fake.knobs().answer_person_with_act_as {
+                return act_as_answer(&fake, SESSION);
+            }
             None
         }
         _ => return oauth_error("unsupported_grant_type"),

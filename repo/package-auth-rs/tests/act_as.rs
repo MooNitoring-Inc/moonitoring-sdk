@@ -135,3 +135,14 @@ async fn ending_the_session_revokes_its_access_token() {
         [tokens.access_token().expose().to_string()]
     );
 }
+
+#[tokio::test]
+async fn a_renewal_answered_with_the_token_of_a_session_is_refused() {
+    let fake = Fake::start().await;
+    let client = fake.client().await;
+    fake.knobs().answer_person_with_act_as = true;
+    let result = client
+        .refresh(&moonitoring_auth::Secret::new("refresh-0"))
+        .await;
+    assert_eq!(refusal(result), ActAsError::Unexpected);
+}

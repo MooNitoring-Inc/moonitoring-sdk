@@ -236,6 +236,10 @@ impl Client {
         ];
         form.extend_from_slice(params);
         let tokens = self.token_request(&form).await?;
+        if tokens.answered_act_as().is_some() {
+            // A renewal is a person's: a Log in as session has no refresh token.
+            return Err(ActAsError::Unexpected.into());
+        }
         match tokens.id_token().cloned() {
             Some(id_token) => {
                 let claims = self.verify(&id_token, None).await?;

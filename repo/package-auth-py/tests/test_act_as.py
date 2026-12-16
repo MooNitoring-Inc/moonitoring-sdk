@@ -222,3 +222,14 @@ def test_a_log_in_as_sign_in_works_with_given_metadata(fake: Fake) -> None:
     request = client.authorization_request(AuthorizationOptions(act_as_session=SESSION))
     tokens = client.finish_sign_in(request.pending, CallbackParams.from_query(fake.authorize_act_as(request.url)))
     assert tokens.act_as is not None and tokens.act_as.actor == STAFF
+
+
+def test_a_renewal_answered_with_a_session_is_refused(fake: Fake) -> None:
+    client = act_as_client(fake)
+    request = client.authorization_request()
+    tokens = client.finish_sign_in(request.pending, CallbackParams.from_query(fake.authorize(request.url)))
+    assert tokens.refresh_token is not None
+    fake.person_act_as = True
+    with pytest.raises(ActAsError) as refused:
+        client.refresh(tokens.refresh_token)
+    assert refused.value.reason is ActAsReason.UNEXPECTED

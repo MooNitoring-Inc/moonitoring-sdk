@@ -132,6 +132,9 @@ class AsyncClient:
 
     async def _renewed(self, request: Request) -> Tokens:
         tokens = self._core.tokens(await self._send(request))
+        if tokens.extra.get("act_as") is not None:
+            # A renewal is a person's: a Log in as session has no refresh token.
+            raise ActAsError(ActAsReason.UNEXPECTED)
         if tokens.id_token is not None:
             return tokens.with_claims(await self.verify_id_token(tokens.id_token, None))
         return tokens
