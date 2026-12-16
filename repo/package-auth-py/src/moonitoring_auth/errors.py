@@ -26,21 +26,83 @@ class UnreachableError(MoonitoringAuthError):
 
 
 class StatusError(MoonitoringAuthError):
-    """An endpoint answered with an unexpected status and no OAuth error."""
+    """An endpoint answered with an unexpected status and no error code of the issuer."""
 
-    def __init__(self, endpoint: str, status: int) -> None:
-        super().__init__(f"the {endpoint} endpoint answered with status {status}")
+    def __init__(self, endpoint: str, status: int, message: str | None = None) -> None:
+        super().__init__(message or f"the {endpoint} endpoint answered with status {status}")
         self.endpoint = endpoint
         self.status = status
 
 
-class OAuthError(MoonitoringAuthError):
-    """The authorization server refused the request, such as ``invalid_grant`` for a revoked refresh token."""
+class TooManyRequestsError(StatusError):
+    """The issuer is receiving too many requests (status 429). ``retry_after`` is the wait it asked for, in seconds,
+    when it gave a number of seconds."""
 
-    def __init__(self, error: str, description: str | None = None) -> None:
-        super().__init__(f"the authorization server refused the request: {error}")
+    def __init__(self, endpoint: str, retry_after: int | None) -> None:
+        super().__init__(endpoint, 429, f"the {endpoint} endpoint is receiving too many requests")
+        self.retry_after = retry_after
+
+
+class OAuthErrorKind(str, enum.Enum):
+    """The error codes an application acts on, whichever spelling the issuer used (``organization_not_admitted`` or
+    the Problem Details slug ``organization-not-admitted``). ``OTHER`` for a code this client does not know."""
+
+    INVALID_REQUEST = "invalid_request"
+    INVALID_CLIENT = "invalid_client"
+    INVALID_GRANT = "invalid_grant"
+    UNAUTHORIZED_CLIENT = "unauthorized_client"
+    UNSUPPORTED_GRANT_TYPE = "unsupported_grant_type"
+    INVALID_SCOPE = "invalid_scope"
+    INVALID_TARGET = "invalid_target"
+    ACCESS_DENIED = "access_denied"
+    SERVER_ERROR = "server_error"
+    TEMPORARILY_UNAVAILABLE = "temporarily_unavailable"
+    ORGANIZATION_NOT_ADMITTED = "organization_not_admitted"
+    REAUTHENTICATION_REQUIRED = "reauthentication_required"
+    REFUSED_WHILE_ACTING_AS = "refused_while_acting_as"
+    OTHER = "other"
+
+    @classmethod
+    def of(cls, code: str) -> OAuthErrorKind:
+        """The kind of a code as received."""
+        try:
+            return cls(code.replace("-", "_"))
+        except ValueError:
+            return cls.OTHER
+
+
+class OAuthError(MoonitoringAuthError):
+    """The authorization server refused the request with its own code, such as ``invalid_grant`` for a revoked refresh
+    token or ``organization_not_admitted`` when the app may not work in that Organization.
+
+    ``error`` is the code as received, ``kind`` the same code normalized. ``refusal`` says why an Organization is not
+    admitted (``blocked``, ``not_listed``, ``not_installed``, ``inactive``, ``not_a_member``), ``reason`` is the reason
+    of a ``blocked`` rule, ``organization`` the Organization a Problem Details names, ``status`` the HTTP status (none
+    for an error the browser brought back). Every text is the issuer's, cut short and without control characters.
+    """
+
+    def __init__(
+        self,
+        error: str,
+        description: str | None = None,
+        *,
+        refusal: str | None = None,
+        reason: str | None = None,
+        organization: str | None = None,
+        status: int | None = None,
+    ) -> None:
+        message = f"the authorization server refused the request: {error}"
+        super().__init__(message + (f" ({refusal})" if refusal else ""))
         self.error = error
         self.description = description
+        self.refusal = refusal
+        self.reason = reason
+        self.organization = organization
+        self.status = status
+
+    @property
+    def kind(self) -> OAuthErrorKind:
+        return OAuthErrorKind.of(self.error)
 
 
 class InvalidResponseError(MoonitoringAuthError):
@@ -114,3 +176,22 @@ class ListenerError(MoonitoringAuthError):
 
 class BrowserError(MoonitoringAuthError):
     """The browser could not be opened."""
+
+
+class ActAsReason(enum.Enum):
+    """Why a Log in as sign-in, or its session, was refused."""
+
+    INVALID_SESSION = "the launch names no Log in as session"
+    MISSING = "the answer is not the token of a Log in as session"
+    UNEXPECTED = "a person's sign-in got the token of a Log in as session"
+    SESSION_MISMATCH = "the token belongs to another Log in as session"
+    INVALID_TOKEN = "the token of the Log in as session is not valid"  # noqa: S105 (a reason, not a password)
+    ENDED = "the Log in as session has ended"
+
+
+class ActAsError(MoonitoringAuthError):
+    """A Log in as sign-in, or its session, was refused."""
+
+    def __init__(self, reason: ActAsReason) -> None:
+        super().__init__(f"the Log in as session was refused: {reason.value}")
+        self.reason = reason

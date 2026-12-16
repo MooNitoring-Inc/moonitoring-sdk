@@ -1,4 +1,4 @@
-"""The tokens, the claims of a verified ID token, and the userinfo answer."""
+"""The tokens, the claims of a verified ID token, a Log in as session, and the userinfo answer."""
 
 from __future__ import annotations
 
@@ -8,6 +8,11 @@ from typing import Any
 
 from .errors import InvalidResponseError
 from .secret import Secret
+
+#: The members of a token answer that :class:`Tokens` reads; the others stay in ``extra``.
+_KNOWN = frozenset(
+    {"access_token", "token_type", "expires_in", "refresh_token", "id_token", "scope", "active_organization"}
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -83,12 +88,24 @@ class UserInfo:
         )
 
 
+@dataclasses.dataclass(frozen=True)
+class ActAs:
+    """A Log in as session, as its verified access token says: ``subject`` is the person acted as, ``actor`` the
+    MooNitoring staff member acting, ``ends_at`` the session's end in seconds since the epoch. It is never renewed."""
+
+    session: str
+    subject: str
+    actor: str
+    ends_at: int
+
+
 @dataclasses.dataclass(frozen=True, repr=False)
 class Tokens:
     """The tokens of a sign-in or a refresh. Never shown by ``repr``.
 
     Keep ``refresh_token`` where only this application reads it: the operating system's credential store, or the
-    server's session.
+    server's session. ``active_organization`` is the Organization the tokens work in, none when the person has several
+    and chose none. ``act_as`` is set for a Log in as session, whose answer has no refresh token and no ID token.
     """
 
     access_token: Secret
@@ -98,6 +115,8 @@ class Tokens:
     scope: str | None
     id_token_claims: IdTokenClaims | None
     extra: dict[str, Any]
+    active_organization: str | None = None
+    act_as: ActAs | None = None
 
     @classmethod
     def from_response(cls, document: Any) -> Tokens:
@@ -109,7 +128,7 @@ class Tokens:
         if str(document.get("token_type", "")).lower() != "bearer":
             raise InvalidResponseError("token", "the token type is not Bearer")
         expires_in = document.get("expires_in")
-        known = {"access_token", "token_type", "expires_in", "refresh_token", "id_token", "scope"}
+        organization = document.get("active_organization")
         return cls(
             access_token=Secret(access_token),
             refresh_token=Secret(document["refresh_token"]) if document.get("refresh_token") else None,
@@ -117,11 +136,15 @@ class Tokens:
             expires_at=time.time() + int(expires_in) if isinstance(expires_in, int) else None,
             scope=document.get("scope"),
             id_token_claims=None,
-            extra={key: value for key, value in document.items() if key not in known},
+            extra={key: value for key, value in document.items() if key not in _KNOWN},
+            active_organization=organization if isinstance(organization, str) and organization else None,
         )
 
     def with_claims(self, claims: IdTokenClaims) -> Tokens:
         return dataclasses.replace(self, id_token_claims=claims)
+
+    def with_act_as(self, act_as: ActAs) -> Tokens:
+        return dataclasses.replace(self, act_as=act_as)
 
     def expires_within(self, seconds: float) -> bool:
         """Whether the access token expires within ``seconds``: time to refresh it."""
@@ -134,5 +157,6 @@ class Tokens:
     def __repr__(self) -> str:
         return (
             f"Tokens(expires_at={self.expires_at!r}, scope={self.scope!r}, "
+            f"active_organization={self.active_organization!r}, act_as={self.act_as!r}, "
             f"has_refresh_token={self.refresh_token is not None}, has_id_token={self.id_token is not None})"
         )

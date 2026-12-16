@@ -54,24 +54,80 @@ with Client.discover(ClientConfig("my-desktop-app")) as client:
 Production unless you choose otherwise: `ClientConfig("my-app", environment=Environment.STAGE)`. Stage's hosts admit
 only MooNitoring's testers; pass the header your proxy needs with `headers=(("Name", Secret("value")),)`.
 
+## Organization
+
+The tokens name the Organization they work in: `tokens.active_organization`, or `None` when the person has several and
+chose none. **Switching renews the tokens for another Organization**:
+
+```python
+tokens = client.switch_organization(session.refresh_token, organization_id)  # a UUID, else ConfigurationError
+session = session.refreshed(tokens)
+```
+
+A refusal is an `OAuthError` with `kind == OAuthErrorKind.ORGANIZATION_NOT_ADMITTED` and its `refusal`; the session
+held until then stays valid. `session.active_organization` always follows the latest answer.
+
+## Log in as
+
+A MooNitoring staff member can open a first-party web app **as a person**, from the Console. Configure the Console's
+address, `ClientConfig(..., act_as_endpoint="https://<console>/act-as/authorize")`, then answer its launch:
+
+```python
+# GET /auth/act-as?session=<uuid>
+request = client.authorization_request(AuthorizationOptions(act_as_session=session_id))
+set_cookie("__Host-signin", sealer.seal_sign_in(request.pending, "/"), max_age=600)
+redirect(request.url)  # to the Console
+```
+
+The callback is the usual one. `finish_sign_in` checks that the answer is for that session and **verifies its access
+token** against the issuer's keys; `tokens.act_as` then gives `session`, `subject` (the person), `actor` (the staff
+member) and `ends_at`. The session has no refresh token and is never renewed: `session.has_ended()` says when to sign
+out, and `session.revocation()` gives the token to revoke at sign-out (the access token, which ends the session at the
+issuer). Every refusal is an `ActAsError` with its `reason`.
+
+## Header source and explicit metadata
+
+`header_source` is a function called **before every call to the issuer**; its headers are added after `headers` and
+win over one of the same name. It is how an app sends a credential it renews, such as `Proxy-Authorization`; what it
+raises reaches the caller unchanged. An `AsyncClient` also accepts one that returns an awaitable.
+
+```python
+config = ClientConfig("my-app", header_source=lambda: {"Proxy-Authorization": f"Bearer {gate_token()}"})
+```
+
+When the server reaches the issuer at an address of its own, give the issuer's metadata instead of discovering it:
+`Client.from_metadata(config, document)`. **The document is checked like a discovered one**: it must name the
+configured issuer, and no discovery call is made.
+
+## Typed refusals
+
+Every refusal of the token and revocation endpoints is an `OAuthError`: `error` as received, `kind` normalized
+(`OAuthErrorKind`, the same for `organization_not_admitted` and the Problem Details slug `organization-not-admitted`),
+`description`, `refusal`, `reason`, `organization` and `status`. **Status 429 is a `TooManyRequestsError`**, a
+`StatusError` with `retry_after` in seconds when the issuer gave one; an answer with no usable code is a
+`StatusError`. The texts are the issuer's, cut short and without control characters; an error's message names only the
+code and the refusal.
+
 ## Public API
 
 | | |
 | --- | --- |
-| `ClientConfig` | `client_id`, `client_secret`, `redirect_uri`, `scopes` (`openid profile email`), `environment` (`PRODUCTION`), `issuer`, `timeout`, `clock_skew`, `headers` |
-| `Client`, `AsyncClient` | `discover(config, http_client=None)`, `authorization_request(options)`, `finish_sign_in(pending, callback)`, `refresh(refresh_token, params)`, `revoke(token, hint)`, `userinfo(access_token, subject)`, `verify_id_token(id_token, nonce)`, `metadata` |
-| `AuthorizationOptions` | `redirect_uri`, `scopes`, `prompt`, `login_hint`, `params` |
+| `ClientConfig` | `client_id`, `client_secret`, `redirect_uri`, `scopes` (`openid profile email`), `environment` (`PRODUCTION`), `issuer`, `timeout`, `clock_skew`, `headers`, `header_source`, `act_as_endpoint` |
+| `Client`, `AsyncClient` | `discover(config, http_client=None)`, `from_metadata(config, document, http_client=None)`, `authorization_request(options)`, `finish_sign_in(pending, callback)`, `refresh(refresh_token, params)`, `switch_organization(refresh_token, organization_id)`, `revoke(token, hint)`, `userinfo(access_token, subject)`, `verify_id_token(id_token, nonce)`, `metadata` |
+| `AuthorizationOptions` | `redirect_uri`, `scopes`, `prompt`, `login_hint`, `params`, `act_as_session` |
 | `CallbackParams` | `from_query(query)`, `from_url(url)`: a repeated parameter is refused |
 | `sign_in_with_browser`, `LoopbackListener` | the native flow (RFC 8252) |
-| `CookieSealer`, `WebSession`, `safe_return_to` | the web flow: AES-256-GCM sealed cookies, return paths of this site only |
-| `Tokens`, `IdTokenClaims`, `UserInfo`, `Secret` | results; `Secret` never shows its value in `repr` or `str` |
-| Errors | `MoonitoringAuthError` and its subclasses; `CallbackError.reason`, `IdTokenError.reason` say why |
+| `CookieSealer`, `WebSession`, `safe_return_to` | the web flow: AES-256-GCM sealed cookies, return paths of this site only; `WebSession.active_organization`, `act_as`, `has_ended()`, `revocation()` |
+| `Tokens`, `IdTokenClaims`, `UserInfo`, `ActAs`, `Secret` | results; `Secret` never shows its value in `repr` or `str` |
+| Errors | `MoonitoringAuthError` and its subclasses; `CallbackError.reason`, `IdTokenError.reason`, `ActAsError.reason` say why; `OAuthError.kind`, `TooManyRequestsError.retry_after` |
 
 **What is refused**: a wrong or missing `state` (compared in constant time), a repeated parameter, an `iss` of another
 issuer or a missing one when the issuer announces it (RFC 9207), an ID token with another `nonce` or none, another
 `iss` or `aud`, several audiences without this client as `azp`, expired or not yet valid, without `iat`, signed with
 an unknown key, `none` or a shared secret, a discovery document of another issuer or with plain-http endpoints, and a
-return path to another site.
+return path to another site. For Log in as: a session id that is not a UUID, a Console address that is not https, an
+answer without the session or for another one, a person's sign-in answered with a session, and a session token with
+another signature, issuer, `sid` or `client_id`, without `act.sub`, or expired.
 
 ## Development
 

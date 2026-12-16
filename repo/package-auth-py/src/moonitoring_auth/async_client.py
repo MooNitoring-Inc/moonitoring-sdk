@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
+import inspect
+from collections.abc import Mapping
 from types import TracebackType
+from typing import Any
 
 import httpx
 
-from ._core import Core, Request, base_headers, read_json, unreachable
+from ._core import Core, Request, base_headers, read_json, unreachable, with_source
+from .act_as import check_config, verify_access_token
 from .authorization import AuthorizationOptions, AuthorizationRequest, CallbackParams, PendingAuthorization
-from .config import ClientConfig
-from .errors import IdTokenError, IdTokenReason, StatusError
+from .config import ClientConfig, HeaderSource
+from .errors import ActAsError, ActAsReason, IdTokenError, IdTokenReason, StatusError
 from .id_token import read_header, verify
 from .metadata import ProviderMetadata, oauth_document_url, openid_document_url
 from .secret import Secret
-from .tokens import IdTokenClaims, Tokens, UserInfo
+from .tokens import ActAs, IdTokenClaims, Tokens, UserInfo
 
 
 class AsyncClient:
-    """An asynchronous client of one issuer, built with :meth:`discover`. Close it with :meth:`aclose`, or use it as
-    an async context manager."""
+    """An asynchronous client of one issuer, built with :meth:`discover` or :meth:`from_metadata`. Close it with
+    :meth:`aclose`, or use it as an async context manager."""
 
     def __init__(self, core: Core, http: httpx.AsyncClient, *, owns_http: bool) -> None:
         self._core = core
@@ -29,22 +33,34 @@ class AsyncClient:
     async def discover(cls, config: ClientConfig, *, http_client: httpx.AsyncClient | None = None) -> AsyncClient:
         """Reads the issuer's metadata (``/.well-known/openid-configuration``, else the OAuth 2.0 one) and builds the
         client. The document must name the configured issuer exactly."""
+        check_config(config)
         http = http_client or httpx.AsyncClient(timeout=config.timeout, follow_redirects=False)
-        issuer = config.resolved_issuer
+        issuer, source = config.resolved_issuer, config.header_source
         headers = base_headers(config)
         try:
             try:
-                document = await _get(http, Request("discovery", "GET", openid_document_url(issuer), headers))
+                document = await _get(http, Request("discovery", "GET", openid_document_url(issuer), headers), source)
             except StatusError as error:
                 if error.status != 404:
                     raise
-                document = await _get(http, Request("discovery", "GET", oauth_document_url(issuer), headers))
+                document = await _get(http, Request("discovery", "GET", oauth_document_url(issuer), headers), source)
             metadata = ProviderMetadata.from_document(document, issuer)
         except Exception:
             if http_client is None:
                 await http.aclose()
             raise
         return cls(Core(config, metadata), http, owns_http=http_client is None)
+
+    @classmethod
+    def from_metadata(
+        cls, config: ClientConfig, document: Mapping[str, Any], *, http_client: httpx.AsyncClient | None = None
+    ) -> AsyncClient:
+        """Builds the client from the issuer's metadata given by the application, checked like a discovered document;
+        no discovery call is made. For a server that reaches the issuer's endpoints at an address of its own."""
+        given = dict(document) if isinstance(document, Mapping) else document
+        core = Core(config, ProviderMetadata.from_document(given, config.resolved_issuer))
+        http = http_client or httpx.AsyncClient(timeout=config.timeout, follow_redirects=False)
+        return cls(core, http, owns_http=http_client is None)
 
     @property
     def metadata(self) -> ProviderMetadata:
@@ -56,35 +72,42 @@ class AsyncClient:
 
     def authorization_request(self, options: AuthorizationOptions | None = None) -> AuthorizationRequest:
         """The address to send the browser to, with PKCE ``S256``, a fresh ``state`` and ``nonce``; and what to keep
-        until the browser comes back."""
+        until the browser comes back. With ``act_as_session``, the Console's address of a Log in as sign-in."""
         return self._core.authorization_request(options or AuthorizationOptions())
 
     async def finish_sign_in(self, pending: PendingAuthorization, callback: CallbackParams) -> Tokens:
         """Checks the answer (``state``, ``iss``, error), exchanges the code with the PKCE verifier and verifies the ID
-        token with the sign-in's ``nonce``. An ID token is required when the sign-in sent a ``nonce``."""
-        tokens = self._core.tokens(await _send(self._http, self._core.code_exchange(pending, callback)))
+        token with the sign-in's ``nonce``. An ID token is required when the sign-in sent a ``nonce``. A Log in as
+        sign-in gets ``act_as`` from its verified access token."""
+        tokens = self._core.tokens(await self._send(self._core.code_exchange(pending, callback)))
+        session = self._core.act_as_session(pending, tokens)
         if tokens.id_token is not None:
-            return tokens.with_claims(await self.verify_id_token(tokens.id_token, pending.nonce))
-        if pending.nonce is not None:
+            tokens = tokens.with_claims(await self.verify_id_token(tokens.id_token, pending.nonce))
+        elif pending.nonce is not None:
             raise IdTokenError(IdTokenReason.MISSING)
+        if session is not None:
+            tokens = tokens.with_act_as(await self._verify_act_as(tokens.access_token, session))
         return tokens
 
     async def refresh(self, refresh_token: Secret, params: dict[str, str] | None = None) -> Tokens:
         """Renews the tokens; keep the new refresh token when the answer carries one. A new ID token is verified."""
-        tokens = self._core.tokens(await _send(self._http, self._core.refresh(refresh_token, params)))
-        if tokens.id_token is not None:
-            return tokens.with_claims(await self.verify_id_token(tokens.id_token, None))
-        return tokens
+        return await self._renewed(self._core.refresh(refresh_token, params))
+
+    async def switch_organization(self, refresh_token: Secret, organization_id: str) -> Tokens:
+        """Renews the tokens for another Organization of the person. A refusal is an :class:`OAuthError`, such as
+        ``organization_not_admitted``; the tokens held until then stay valid."""
+        return await self._renewed(self._core.switch_organization(refresh_token, organization_id))
 
     async def revoke(self, token: Secret, hint: str = "refresh_token") -> None:
-        """Revokes a token (RFC 7009), such as the refresh token at sign-out."""
-        response = await _send(self._http, self._core.revocation(token, hint))
+        """Revokes a token (RFC 7009): the refresh token at sign-out, or the access token to end a Log in as
+        session."""
+        response = await self._send(self._core.revocation(token, hint))
         if not 200 <= response.status_code < 300:
             read_json("revocation", response)
 
     async def userinfo(self, access_token: Secret, subject: str | None = None) -> UserInfo:
         """The person's claims for an access token; refused unless about ``subject`` when it is given."""
-        info = UserInfo.from_document(await _get(self._http, self._core.userinfo(access_token)))
+        info = UserInfo.from_document(await self._get(self._core.userinfo(access_token)))
         if subject is not None and info.subject != subject:
             raise IdTokenError(IdTokenReason.SUBJECT_MISMATCH)
         return info
@@ -92,13 +115,7 @@ class AsyncClient:
     async def verify_id_token(self, id_token: Secret, nonce: Secret | None = None) -> IdTokenClaims:
         """Verifies an ID token against the issuer's keys, and its ``nonce`` when given."""
         expected = self._core.expected(nonce)
-        alg, kid = read_header(id_token, expected.algorithms)
-        key, may_fetch = self._core.keys.lookup(kid, alg)
-        if key is None:
-            if not may_fetch:
-                raise IdTokenError(IdTokenReason.UNKNOWN_KEY)
-            self._core.keys.store(await _get(self._http, self._core.jwks()))
-            key = self._core.keys.select_fetched(kid, alg)
+        alg, key = await self._key(id_token, expected.algorithms)
         return verify(id_token, alg, key, expected)
 
     async def aclose(self) -> None:
@@ -113,13 +130,47 @@ class AsyncClient:
     ) -> None:
         await self.aclose()
 
+    async def _renewed(self, request: Request) -> Tokens:
+        tokens = self._core.tokens(await self._send(request))
+        if tokens.id_token is not None:
+            return tokens.with_claims(await self.verify_id_token(tokens.id_token, None))
+        return tokens
 
-async def _send(http: httpx.AsyncClient, request: Request) -> httpx.Response:
+    async def _verify_act_as(self, access_token: Secret, session: str) -> ActAs:
+        expected = self._core.expected(None)
+        try:
+            alg, key = await self._key(access_token, expected.algorithms)
+        except IdTokenError as error:
+            raise ActAsError(ActAsReason.INVALID_TOKEN) from error
+        return verify_access_token(access_token, alg, key, expected, session)
+
+    async def _key(self, token: Secret, algorithms: tuple[str, ...]) -> tuple[str, Any]:
+        alg, kid = read_header(token, algorithms)
+        key, may_fetch = self._core.keys.lookup(kid, alg)
+        if key is None:
+            if not may_fetch:
+                raise IdTokenError(IdTokenReason.UNKNOWN_KEY)
+            self._core.keys.store(await self._get(self._core.jwks()))
+            key = self._core.keys.select_fetched(kid, alg)
+        return alg, key
+
+    async def _send(self, request: Request) -> httpx.Response:
+        return await _send(self._http, request, self._core.config.header_source)
+
+    async def _get(self, request: Request) -> object:
+        return read_json(request.endpoint, await self._send(request))
+
+
+async def _send(http: httpx.AsyncClient, request: Request, source: HeaderSource | None) -> httpx.Response:
+    headers: dict[str, str] | httpx.Headers = request.headers
+    if source is not None:
+        extra = source()
+        headers = with_source(request.headers, await extra if inspect.isawaitable(extra) else extra)
     try:
-        return await http.request(request.method, request.url, headers=request.headers, data=request.form)
+        return await http.request(request.method, request.url, headers=headers, data=request.form)
     except httpx.HTTPError as error:
         raise unreachable(request.endpoint, error) from None
 
 
-async def _get(http: httpx.AsyncClient, request: Request) -> object:
-    return read_json(request.endpoint, await _send(http, request))
+async def _get(http: httpx.AsyncClient, request: Request, source: HeaderSource | None) -> object:
+    return read_json(request.endpoint, await _send(http, request, source))
