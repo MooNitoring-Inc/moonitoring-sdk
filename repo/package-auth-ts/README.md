@@ -30,8 +30,8 @@ const client = createMoonitoringClient({
 | `client.discover()` | the issuer's metadata (`/.well-known/openid-configuration`, else the OAuth 2.0 one), kept for `discoveryTtl` seconds; a failed discovery is retried on the next call |
 | `client.createAuthorizationRequest({ prompt?, loginHint?, params? })` | `{ url, pending }`: send the browser to `url` and keep `pending` on your server. PKCE `S256`, a fresh `state` and, with `openid`, a fresh `nonce` |
 | `client.handleCallback(pending, url)` | checks `state` (constant time) and `iss` (RFC 9207), exchanges the code with the verifier and the secret (HTTP Basic, or the form when asked or when the issuer takes only that), verifies the ID token: signature against the issuer's JWKS, `iss`, `aud`, `azp`, `exp`, `nbf`, `iat`, `nonce`. Returns `Tokens` |
-| `client.refresh(refreshToken, { expectedSubject? })` | new `Tokens`; the refresh token **rotates**, so keep the new one. An ID token about another person is refused |
-| `client.switchOrganization(refreshToken, organizationId, { expectedSubject? })` | a refresh that moves the tokens to another Organization of the person (see below) |
+| `client.refresh(refreshToken, { expectedSubject?, requireSubject? })` | new `Tokens`; the refresh token **rotates**, so keep the new one. An ID token about another person is refused |
+| `client.switchOrganization(refreshToken, organizationId, { expectedSubject?, requireSubject? })` | a refresh that moves the tokens to another Organization of the person (see below) |
 | `client.revoke(token, hint = 'refresh_token')` | revokes a token; a refresh token ends its whole chain |
 | `client.userinfo(accessToken, expectedSubject?)` | the person's claims at `/userinfo` |
 
@@ -43,12 +43,15 @@ person, else the access token's (below).
 ## Organization access only
 
 **An app may ask for no scope at all** (`scopes: []`): the address then carries no `scope` and no `nonce`, and no ID
-token comes. The subject is then the access token's: when it is a JWT, it is verified as an **Organization token of
-this issuer** (the issuer's keys, `iss`, `exp` and `nbf`, `aud` exactly `organization`, `client_id` this app, a `sub`,
-and `org` equal to the answer's active Organization, both absent being equal); one that fails is
-`access_token_invalid`. An access token that is not a JWT is another issuer's to read: no subject, no error. A sign-in
-that sent a `nonce` still needs its ID token. With `expectedSubject`, a refresh about anyone else is refused
-(`subject_mismatch`), whichever token says it.
+token comes. The subject is then the access token's: when it is a JWT (exactly three parts, none empty), it is
+verified as an **Organization token of this issuer** (the issuer's keys, `iss`, `exp` and `nbf`, `aud` exactly
+`organization`, `client_id` this app, a `sub`, `org` a string equal to the answer's active Organization or absent with
+none, and neither `act` nor `sid`, which only Log in as tokens carry). A claim is present whatever its value: `"org":
+null` is not an absent `org`. A token that fails is `access_token_invalid`. An access token that is not a JWT is
+another issuer's to read: no subject, no error. A sign-in that sent a `nonce` still needs its ID token. With
+`expectedSubject`, a refresh about anyone else is refused (`subject_mismatch`), whichever token says it; with
+`requireSubject: true`, one that names nobody is refused too, as a session whose person came from the access token
+needs.
 
 | Option | Default | |
 | --- | --- | --- |
@@ -228,10 +231,11 @@ export default {
 ## A dev issuer in Docker
 
 **Plain http is allowed only on this computer** (`127.0.0.1`, `::1`, `localhost`). To reach a dev issuer that runs in
-Docker or on another machine, run a relay that listens on `127.0.0.1` where the app runs and forwards to it, such as
+Docker **on the same machine** (the developer's computer), run a relay that listens on `127.0.0.1` where the app runs and forwards to it, such as
 `socat TCP-LISTEN:8100,fork,reuseaddr,bind=127.0.0.1 TCP:host.docker.internal:8100` in the app container's network
 namespace. Use `http://127.0.0.1:8100` as the issuer: it must be the `iss` the dev issuer writes. Or give its
-`metadata`, whose endpoints must then be on the loopback too.
+`metadata`, whose endpoints must then be on the loopback too. **The relay is for one machine only**: an issuer on
+another machine is reached over `https` (TLS), never through a relay across a network.
 
 ## Development
 

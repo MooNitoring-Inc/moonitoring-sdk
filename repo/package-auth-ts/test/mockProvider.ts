@@ -57,8 +57,10 @@ export interface Knobs {
   /** What the revocation endpoint answers instead of 200, as JSON. */
   revocationBody?: unknown
   actAs: ActAsMode
-  /** The access token of a person's sign-in or refresh, instead of `access-<n>`. */
+  /** The access token of every answer (a person's or a Log in as one), instead of the usual one. */
   accessToken?: string
+  /** A switch leaves `activeOrganization` as the knob says, instead of the Organization asked for. */
+  fixedOrganization?: boolean
   /** A person's code, or a refresh, is answered with `act_as`, as if it were a Log in as one. */
   actAsOnPersonCode: boolean
 }
@@ -242,6 +244,12 @@ export async function createMockProvider(): Promise<MockProvider> {
               act_as: { session: knobs.actAs === 'other_session' ? crypto.randomUUID() : issued.session, ends_at: new Date(endsAt * 1000).toISOString() },
             }
             if (knobs.actAs === 'no_act_as') delete answer.act_as
+            if (knobs.accessToken !== undefined) {
+              // A token of the shared fixture, with the answer's Organization of the knobs.
+              answer.access_token = knobs.accessToken
+              delete answer.active_organization
+              if (knobs.activeOrganization !== undefined) answer.active_organization = knobs.activeOrganization
+            }
             return json(200, answer)
           }
           nonce = issued.nonce
@@ -258,7 +266,7 @@ export async function createMockProvider(): Promise<MockProvider> {
               reason: 'Only insurance brokers',
             })
           }
-          if (organization !== null) knobs.activeOrganization = organization
+          if (organization !== null && !knobs.fixedOrganization) knobs.activeOrganization = organization
           knobs.refreshCounter += 1
         }
         else {

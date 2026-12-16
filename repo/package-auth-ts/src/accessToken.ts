@@ -14,23 +14,32 @@ export interface OrganizationTokenClaims extends JWTPayload {
   act?: { sub?: unknown }
 }
 
-/** Whether `token` has the shape of a JWT: three parts separated by dots. */
+/** Whether `token` has the shape of a JWT: exactly three parts separated by dots, none of them empty. */
 export function looksLikeJwt(token: string): boolean {
-  return token.split('.').length === 3
+  const parts = token.split('.')
+  return parts.length === 3 && parts.every(part => part !== '')
+}
+
+/** Whether the claims name `name`, whatever its value: `null` is not absence. */
+function has(claims: object, name: string): boolean {
+  return Object.prototype.hasOwnProperty.call(claims, name)
 }
 
 /**
  * Verifies an Organization token of this issuer, the access token of a sign-in or of a Log in as session: the
  * signature with the issuer's keys (the ID token's algorithm rules), `iss`, `exp` and `nbf` with the clock tolerance,
  * `aud` exactly `organization` (or a list of it alone), `client_id` this client, `sub` a non-empty string, and `org`
- * equal to the answer's active Organization, both absent being equal. Any failure of the token is `code`; the
- * network's failures (and the header source's) are passed on.
+ * a string equal to the answer's active Organization, or absent with none (a member is present whatever its value,
+ * `null` included). A person's token (`path: 'person'`) carries neither `act` nor `sid`: access writes them only in
+ * Log in as tokens. Any failure of the token is `code`; the network's failures (and the header source's) are passed
+ * on.
  */
 export async function verifyOrganizationToken(
   token: string,
   metadata: ProviderMetadata,
   keys: JWTVerifyGetKey,
   expected: { clientId: string, organization: string | undefined, clockTolerance: number },
+  path: 'person' | 'act_as',
   code: AuthErrorCode,
   message: string,
 ): Promise<OrganizationTokenClaims> {
@@ -53,12 +62,16 @@ export async function verifyOrganizationToken(
   }
   const claims = payload as JWTPayload & { client_id?: unknown, org?: unknown }
   const audience = Array.isArray(claims.aud) && claims.aud.length === 1 ? claims.aud[0] : claims.aud
+  const organizationOk = has(claims, 'org')
+    ? typeof claims.org === 'string' && claims.org === expected.organization
+    : expected.organization === undefined
   if (
     audience !== 'organization'
     || claims.client_id !== expected.clientId
     || typeof claims.sub !== 'string' || claims.sub === ''
     || typeof claims.exp !== 'number'
-    || claims.org !== expected.organization
+    || !organizationOk
+    || (path === 'person' && (has(claims, 'act') || has(claims, 'sid')))
   ) {
     fail(code, message)
   }

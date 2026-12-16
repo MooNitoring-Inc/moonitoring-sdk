@@ -2,7 +2,10 @@
 import type { JWTPayload } from 'jose'
 import { beforeEach, describe, expect, it } from 'vitest'
 import fixture from '../../../testdata/access-tokens.json' with { type: 'json' }
-import { ACT_AS_ENDPOINT, CLIENT_ID, createMockProvider, ISSUER, REDIRECT_URI, SESSION, SUBJECT, type ActAsMode, type MockProvider } from './mockProvider.ts'
+import type { Tokens } from '../src/index.ts'
+import {
+  ACT_AS_ENDPOINT, CLIENT_ID, createMockProvider, ISSUER, OTHER_ORGANIZATION, REDIRECT_URI, SESSION, SUBJECT, type ActAsMode, type MockProvider,
+} from './mockProvider.ts'
 import { clientOf, refusal, signIn } from './support.ts'
 
 interface Case {
@@ -11,16 +14,25 @@ interface Case {
   signed_by?: 'other'
   opaque?: string
   active_organization: string | null
-  expect: 'subject' | 'invalid' | 'unverified'
+  expect: 'subject' | 'invalid' | 'unverified' | 'act_as'
   subject?: string
+  actor?: string
 }
 
-/** The claims of a case: the base with the case's members, `null` ones left out, the placeholders filled. */
-function claimsOf(entry: Case): JWTPayload {
+const cases = fixture.cases as Case[]
+const actAsCases = fixture.act_as_cases as Case[]
+
+/**
+ * The claims of a case: the base with the case's members, `null` ones left out, `"$null"` written as null, the
+ * placeholders filled.
+ */
+function claimsOf(entry: Pick<Case, 'claims'>): JWTPayload {
   const now = Math.floor(Date.now() / 1000)
   const fill = (value: unknown): unknown => {
     if (value === '$issuer') return ISSUER
     if (value === '$client_id') return CLIENT_ID
+    if (value === '$session') return SESSION
+    if (value === '$null') return null
     if (value === '$now') return now
     if (typeof value === 'string') {
       const match = /^\$now([+-])(\d+)$/.exec(value)
@@ -32,6 +44,26 @@ function claimsOf(entry: Case): JWTPayload {
   return Object.fromEntries(Object.entries(merged).filter(([, value]) => value !== null).map(([name, value]) => [name, fill(value)]))
 }
 
+/** The answer of the next token call: the case's access token, no ID token, and its active Organization. */
+async function answerWith(entry: Case) {
+  provider.knobs.accessToken = entry.opaque ?? await provider.sign(claimsOf(entry), entry.signed_by ?? 'issuer')
+  provider.knobs.activeOrganization = entry.active_organization ?? undefined
+}
+
+/** What a case expects of the tokens, or of their refusal. */
+async function check(entry: Case, call: Promise<Tokens>) {
+  if (entry.expect === 'invalid') {
+    const error = await refusal(call)
+    expect(error.code).toBe('access_token_invalid')
+    expect(error.message).not.toContain(provider.knobs.accessToken)
+    return
+  }
+  const tokens = await call
+  expect(tokens.claims).toBeUndefined()
+  if (entry.expect === 'subject') expect(tokens.subject).toBe(entry.subject)
+  else expect('subject' in tokens).toBe(false)
+}
+
 let provider: MockProvider
 
 beforeEach(async () => {
@@ -40,20 +72,55 @@ beforeEach(async () => {
 })
 
 describe('the shared fixture', () => {
-  it.each((fixture.cases as Case[]).map(entry => [entry.name, entry] as const))('%s', async (_, entry) => {
-    provider.knobs.accessToken = entry.opaque ?? await provider.sign(claimsOf(entry), entry.signed_by ?? 'issuer')
-    provider.knobs.activeOrganization = entry.active_organization ?? undefined
+  const named = cases.map(entry => [entry.name, entry] as const)
+
+  it.each(named)('at the sign-in: %s', async (_, entry) => {
+    await answerWith(entry)
+    await check(entry, signIn(provider, clientOf(provider, { scopes: [] })))
+  })
+
+  it.each(named)('at a refresh: %s', async (_, entry) => {
     const client = clientOf(provider, { scopes: [] })
+    await answerWith(cases[0]!)
+    const tokens = await signIn(provider, client)
+    await answerWith(entry)
+    await check(entry, client.refresh(tokens.refreshToken!))
+  })
+
+  it.each(named)('at a switch: %s', async (_, entry) => {
+    const client = clientOf(provider, { scopes: [] })
+    await answerWith(cases[0]!)
+    const tokens = await signIn(provider, client)
+    await answerWith(entry)
+    provider.knobs.fixedOrganization = true
+    await check(entry, client.switchOrganization(tokens.refreshToken!, OTHER_ORGANIZATION))
+  })
+
+  it.each(actAsCases.map(entry => [entry.name, entry] as const))('through Log in as: %s', async (_, entry) => {
+    await answerWith(entry)
+    const client = clientOf(provider, { actAsEndpoint: ACT_AS_ENDPOINT })
+    const { url, pending } = await client.createAuthorizationRequest({ actAs: SESSION })
+    const callback = client.handleCallback(pending, provider.authorizeActAs(url))
     if (entry.expect === 'invalid') {
-      const error = await refusal(signIn(provider, client))
-      expect(error.code).toBe('access_token_invalid')
-      expect(error.message).not.toContain(provider.knobs.accessToken)
+      expect((await refusal(callback)).code).toBe('act_as_invalid_token')
       return
     }
+    const tokens = await callback
+    expect(tokens.actAs).toMatchObject({ session: SESSION, subject: SUBJECT, actor: entry.actor })
+    expect(tokens.subject).toBe(SUBJECT)
+  })
+})
+
+describe('a renewal that names nobody', () => {
+  it('is refused when the subject is required, and accepted when it is not', async () => {
+    const client = clientOf(provider, { scopes: [] })
+    await answerWith(cases[0]!)
     const tokens = await signIn(provider, client)
-    expect(tokens.claims).toBeUndefined()
-    if (entry.expect === 'subject') expect(tokens.subject).toBe(entry.subject)
-    else expect('subject' in tokens).toBe(false)
+    provider.knobs.accessToken = 'an-opaque-token'
+    expect((await refusal(client.refresh(tokens.refreshToken!, { expectedSubject: SUBJECT, requireSubject: true }))).code).toBe('subject_mismatch')
+    // The issuer rotated the chain before the client refused its answer: the next refresh token is refresh-1.
+    await expect(client.refresh('refresh-1', { expectedSubject: SUBJECT })).resolves.toMatchObject({ accessToken: 'an-opaque-token' })
+    expect((await refusal(client.switchOrganization('refresh-2', OTHER_ORGANIZATION, { requireSubject: true }))).code).toBe('subject_mismatch')
   })
 })
 
@@ -70,7 +137,7 @@ describe('a sign-in with no scope', () => {
   })
 
   it('still needs the ID token of a sign-in that sent a nonce', async () => {
-    provider.knobs.accessToken = await provider.sign(claimsOf({ name: '', active_organization: null, expect: 'subject', claims: {} }))
+    provider.knobs.accessToken = await provider.sign(claimsOf({ claims: {} }))
     expect((await refusal(signIn(provider, clientOf(provider)))).code).toBe('id_token_missing')
   })
 
@@ -88,7 +155,7 @@ describe('a sign-in with no scope', () => {
 
   it('passes on a network failure while the keys are fetched', async () => {
     const client = clientOf(provider, { scopes: [] })
-    provider.knobs.accessToken = await provider.sign(claimsOf({ name: '', active_organization: null, expect: 'subject', claims: { org: null } }))
+    provider.knobs.accessToken = await provider.sign(claimsOf({ claims: { org: null } }))
     provider.knobs.down.add('/jwks')
     expect((await refusal(signIn(provider, client))).code).toBe('unreachable')
   })

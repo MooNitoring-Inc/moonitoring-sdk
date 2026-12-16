@@ -93,6 +93,17 @@ export interface AuthorizationRequestOptions {
   actAs?: string
 }
 
+/** What a refresh or a switch checks about whom the new tokens are about. */
+export interface RefreshOptions {
+  /** Tokens about anyone else (by any source of `subject`) are refused: `subject_mismatch`. */
+  expectedSubject?: string
+  /**
+   * Tokens that name nobody are refused too (`subject_mismatch`): for a session whose person came from the access
+   * token, which a renewal must name again.
+   */
+  requireSubject?: boolean
+}
+
 /** A client of one issuer: discovery (cached), then sign-ins, refreshes, revocations and userinfo. */
 export interface MoonitoringClient {
   /** The issuer this client talks to. */
@@ -107,12 +118,12 @@ export interface MoonitoringClient {
    */
   handleCallback(pending: PendingAuthorization, callback: URL | URLSearchParams | string): Promise<Tokens>
   /** A new access token. With `expectedSubject`, tokens about anyone else (by any source of `subject`) are refused. */
-  refresh(refreshToken: string, options?: { expectedSubject?: string }): Promise<Tokens>
+  refresh(refreshToken: string, options?: RefreshOptions): Promise<Tokens>
   /**
    * A refresh that moves the tokens to another Organization of the person. A refusal is an `oauth` error, such as
    * `organization_not_admitted` with its `refusal`.
    */
-  switchOrganization(refreshToken: string, organizationId: string, options?: { expectedSubject?: string }): Promise<Tokens>
+  switchOrganization(refreshToken: string, organizationId: string, options?: RefreshOptions): Promise<Tokens>
   /** Revokes a token: a refresh token ends its whole chain, the access token of a Log in as session the session. */
   revoke(token: string, hint?: 'refresh_token' | 'access_token'): Promise<void>
   /** The person's claims at `/userinfo`. With `expectedSubject`, an answer about anyone else is refused. */
@@ -192,7 +203,7 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
   const tokensOf = async (
     response: Response,
     kind: 'code' | 'refresh',
-    expected: { nonce?: string, requireIdToken: boolean, subject?: string, actAsSession?: string },
+    expected: { nonce?: string, requireIdToken: boolean, subject?: string, requireSubject?: boolean, actAsSession?: string },
   ): Promise<Tokens> => {
     // A refusal is read here, so its fields (`refusal`, `reason`, `Retry-After`) are kept.
     if (!response.ok) throw await refusalOf(response, 'token')
@@ -246,13 +257,15 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
       if (!keys) fail('discovery', 'the issuer publishes no jwks_uri')
       const claims = await verifyOrganizationToken(result.access_token, metadata, keys, {
         clientId: config.clientId, organization, clockTolerance,
-      }, 'access_token_invalid', 'the access token was refused')
+      }, 'person', 'access_token_invalid', 'the access token was refused')
       accessSubject = claims.sub
     }
     const subject = verified?.claims.sub ?? actAs?.subject ?? accessSubject
     if (expected.subject !== undefined && subject !== undefined && subject !== expected.subject) {
       fail('subject_mismatch', 'the tokens are about another subject')
     }
+    // A session whose person came from the access token must be told whom a renewal is about.
+    if (expected.requireSubject && subject === undefined) fail('subject_mismatch', 'the tokens name no subject')
     return {
       accessToken: result.access_token,
       refreshToken: result.refresh_token,
@@ -266,7 +279,7 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
     }
   }
 
-  const refreshWith = async (refreshToken: string, parameters: Record<string, string>, subject?: string): Promise<Tokens> => {
+  const refreshWith = async (refreshToken: string, parameters: Record<string, string>, check: RefreshOptions): Promise<Tokens> => {
     const metadata = await discovery().metadata
     let response: Response
     try {
@@ -278,7 +291,7 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
     catch (error) {
       throw fromOAuth(error, 'token')
     }
-    return tokensOf(response, 'refresh', { requireIdToken: false, subject })
+    return tokensOf(response, 'refresh', { requireIdToken: false, subject: check.expectedSubject, requireSubject: check.requireSubject })
   }
 
   return {
@@ -324,11 +337,11 @@ export function createMoonitoringClient(config: ClientConfig): MoonitoringClient
       })
     },
 
-    refresh: (refreshToken, refreshOptions = {}) => refreshWith(refreshToken, {}, refreshOptions.expectedSubject),
+    refresh: (refreshToken, refreshOptions = {}) => refreshWith(refreshToken, {}, refreshOptions),
 
     async switchOrganization(refreshToken, organizationId, switchOptions = {}) {
       if (!isUuid(organizationId)) fail('configuration', 'the Organization id is not a UUID')
-      return refreshWith(refreshToken, { organization_id: organizationId }, switchOptions.expectedSubject)
+      return refreshWith(refreshToken, { organization_id: organizationId }, switchOptions)
     },
 
     async revoke(token, hint = 'refresh_token') {

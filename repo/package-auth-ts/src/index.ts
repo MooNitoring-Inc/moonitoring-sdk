@@ -6,7 +6,7 @@
  * pending sign-in and the tokens live is the app's choice (see the README for a cookie reference).
  */
 export { createMoonitoringClient } from './client.ts'
-export type { AuthorizationRequestOptions, ClientConfig, MoonitoringClient, Tokens } from './client.ts'
+export type { AuthorizationRequestOptions, ClientConfig, MoonitoringClient, RefreshOptions, Tokens } from './client.ts'
 export type { ActAs } from './actAs.ts'
 export type { PendingAuthorization } from './authorization.ts'
 export type { ProviderMetadata } from './discovery.ts'

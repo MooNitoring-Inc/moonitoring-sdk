@@ -49,7 +49,7 @@ export function checkActAsAnswer(answer: unknown, session: string | undefined): 
 /**
  * Verifies the access token of a Log in as session as an Organization token of this issuer (see
  * `verifyOrganizationToken`: `aud`, `client_id`, `sub` and the `org` of the answer's active Organization, both absent
- * being equal), then its `sid` (the session) and `act.sub`. Any failure of the token is `act_as_invalid_token`.
+ * being equal), then its `sid` (a string, the session) and `act` (an object whose `sub` is a non-empty string). Any failure of the token is `act_as_invalid_token`.
  */
 export async function verifyActAsToken(
   token: string,
@@ -58,8 +58,11 @@ export async function verifyActAsToken(
   expected: { clientId: string, session: string, organization: string | undefined, clockTolerance: number },
 ): Promise<ActAs> {
   const message = 'the Log in as access token was refused'
-  const claims = await verifyOrganizationToken(token, metadata, keys, expected, 'act_as_invalid_token', message)
-  const actor = claims.act?.sub
-  if (claims.sid !== expected.session || typeof actor !== 'string' || actor === '') fail('act_as_invalid_token', message)
+  const claims = await verifyOrganizationToken(token, metadata, keys, expected, 'act_as', 'act_as_invalid_token', message)
+  const act: unknown = claims.act
+  const actor = act !== null && typeof act === 'object' && !Array.isArray(act) ? (act as { sub?: unknown }).sub : undefined
+  if (typeof claims.sid !== 'string' || claims.sid !== expected.session || typeof actor !== 'string' || actor === '') {
+    fail('act_as_invalid_token', message)
+  }
   return { session: expected.session, subject: claims.sub, actor, endsAt: claims.exp }
 }
