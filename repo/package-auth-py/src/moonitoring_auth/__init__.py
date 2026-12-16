@@ -2,17 +2,19 @@
 
 Discovery, PKCE ``S256`` with ``state`` and ``nonce``, the callback checks (``state`` in constant time, ``iss`` as RFC
 9207 asks), the code exchange, refresh, revocation, ID token verification against the issuer's JWKS, ``userinfo``, the
-native loopback flow and sealed cookies for a web app's server. Production is the default issuer; stage is chosen
-with ``Environment.STAGE``.
+native loopback flow and sealed cookies for a web app's server; the active Organization, Log in as and typed
+refusals. Production is the default issuer; stage is chosen with ``Environment.STAGE``.
 """
 
 from .async_client import AsyncClient
 from .authorization import AuthorizationOptions, AuthorizationRequest, CallbackParams, PendingAuthorization
 from .client import Client
-from .config import ClientConfig
+from .config import ClientConfig, HeaderSource
 from .environment import Environment, Issuer
 from .errors import (
     AccessDeniedError,
+    ActAsError,
+    ActAsReason,
     BrowserError,
     CallbackError,
     CallbackReason,
@@ -24,18 +26,23 @@ from .errors import (
     ListenerError,
     MoonitoringAuthError,
     OAuthError,
+    OAuthErrorKind,
     StatusError,
     TimedOutError,
+    TooManyRequestsError,
     UnreachableError,
 )
 from .metadata import ProviderMetadata
 from .native import LoopbackListener, sign_in_with_browser
 from .secret import Secret
-from .tokens import IdTokenClaims, Tokens, UserInfo
+from .tokens import ActAs, IdTokenClaims, Tokens, UserInfo
 from .web import CookieSealer, WebSession, safe_return_to
 
 __all__ = [
     "AccessDeniedError",
+    "ActAs",
+    "ActAsError",
+    "ActAsReason",
     "AsyncClient",
     "AuthorizationOptions",
     "AuthorizationRequest",
@@ -49,6 +56,7 @@ __all__ = [
     "CookieSealer",
     "DiscoveryError",
     "Environment",
+    "HeaderSource",
     "IdTokenClaims",
     "IdTokenError",
     "IdTokenReason",
@@ -58,12 +66,14 @@ __all__ = [
     "LoopbackListener",
     "MoonitoringAuthError",
     "OAuthError",
+    "OAuthErrorKind",
     "PendingAuthorization",
     "ProviderMetadata",
     "Secret",
     "StatusError",
     "TimedOutError",
     "Tokens",
+    "TooManyRequestsError",
     "UnreachableError",
     "UserInfo",
     "WebSession",

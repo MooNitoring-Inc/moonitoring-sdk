@@ -1,8 +1,9 @@
 //! What the application tells the client about itself.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::{Environment, Issuer, Secret};
+use crate::{Environment, HeaderSource, Issuer, Secret};
 
 /// The scopes asked for when the application names none: who the person is, their name and their e-mail.
 const DEFAULT_SCOPES: [&str; 3] = ["openid", "profile", "email"];
@@ -31,6 +32,18 @@ pub struct ClientConfig {
     timeout: Duration,
     clock_skew: Duration,
     headers: Vec<(String, Secret)>,
+    header_source: Option<SharedSource>,
+    act_as_endpoint: Option<String>,
+}
+
+/// The application's [`HeaderSource`], shared by every call.
+#[derive(Clone)]
+pub(crate) struct SharedSource(pub(crate) Arc<dyn HeaderSource>);
+
+impl std::fmt::Debug for SharedSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeaderSource")
+    }
 }
 
 impl ClientConfig {
@@ -48,6 +61,8 @@ impl ClientConfig {
             timeout: Duration::from_secs(30),
             clock_skew: Duration::from_secs(60),
             headers: Vec::new(),
+            header_source: None,
+            act_as_endpoint: None,
         }
     }
 
@@ -107,6 +122,22 @@ impl ClientConfig {
         self
     }
 
+    /// Headers made again before every call to the issuer, such as the `Proxy-Authorization` of a gate whose
+    /// credential expires ([`HeaderSource`]). They are added after the fixed [`header`](Self::header)s.
+    pub fn header_source(mut self, source: impl HeaderSource + 'static) -> Self {
+        self.header_source = Some(SharedSource(Arc::new(source)));
+        self
+    }
+
+    /// The address where a Log in as sign-in gets its code instead of the authorization endpoint: the Console's
+    /// `/act-as/authorize` of the environment. Only a first-party web app that MooNitoring launches for Log in as
+    /// needs it. It must be `https` (or `http` on a
+    /// loopback address, for a loopback issuer); the client refuses anything else when it is built.
+    pub fn act_as_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.act_as_endpoint = Some(endpoint.into());
+        self
+    }
+
     /// The client id.
     pub fn client_id(&self) -> &str {
         &self.client_id
@@ -139,5 +170,13 @@ impl ClientConfig {
 
     pub(crate) fn skew(&self) -> Duration {
         self.clock_skew
+    }
+
+    pub(crate) fn source(&self) -> Option<&SharedSource> {
+        self.header_source.as_ref()
+    }
+
+    pub(crate) fn act_as_address(&self) -> Option<&str> {
+        self.act_as_endpoint.as_deref()
     }
 }

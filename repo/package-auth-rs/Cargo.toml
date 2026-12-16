@@ -1,6 +1,6 @@
 [package]
 name = "moonitoring-auth"
-version = "0.1.0"
+version = "0.2.0"
 description = "Sign in with MooNitoring: an OAuth 2.1 and OpenID Connect client with PKCE, ID token verification and the native loopback flow."
 keywords = ["moonitoring", "oauth", "openid-connect", "pkce", "sign-in"]
 categories = ["authentication", "web-programming::http-client"]

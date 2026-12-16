@@ -3,8 +3,9 @@
 
 use url::Url;
 
+use crate::act_as::is_uuid;
 use crate::pkce::Pkce;
-use crate::{Error, ProviderMetadata, Secret};
+use crate::{ActAsError, Error, ProviderMetadata, Secret};
 
 /// Parameters the client sets itself, which [`AuthorizationOptions::param`] cannot override.
 const RESERVED: [&str; 9] = [
@@ -28,6 +29,7 @@ pub struct AuthorizationOptions {
     prompt: Option<String>,
     login_hint: Option<String>,
     extra: Vec<(String, String)>,
+    act_as: Option<String>,
 }
 
 impl AuthorizationOptions {
@@ -63,6 +65,15 @@ impl AuthorizationOptions {
     /// (`state`, `nonce`, `code_challenge`…) are refused when the request is built.
     pub fn param(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra.push((name.into(), value.into()));
+        self
+    }
+
+    /// A Log in as sign-in for the session `session`, the `session` of the launch address the Console opened: the
+    /// browser goes to the [act-as endpoint](crate::ClientConfig::act_as_endpoint) instead of the authorization
+    /// endpoint, and the scopes, `prompt`, `login_hint` and other parameters are not sent. A session that is not a
+    /// UUID is refused with [`ActAsError::InvalidSession`].
+    pub fn act_as(mut self, session: impl Into<String>) -> Self {
+        self.act_as = Some(session.into());
         self
     }
 }
@@ -101,6 +112,7 @@ pub struct PendingAuthorization {
     nonce: Option<Secret>,
     verifier: Secret,
     redirect_uri: String,
+    act_as_session: Option<String>,
 }
 
 impl PendingAuthorization {
@@ -116,7 +128,19 @@ impl PendingAuthorization {
             nonce,
             verifier,
             redirect_uri: redirect_uri.into(),
+            act_as_session: None,
         }
+    }
+
+    /// The same sign-in, launched for the Log in as session `session`, as restored from where it was kept.
+    pub fn for_act_as(mut self, session: impl Into<String>) -> Self {
+        self.act_as_session = Some(session.into());
+        self
+    }
+
+    /// The Log in as session the sign-in was launched for; `None` for a person's own sign-in.
+    pub fn act_as_session(&self) -> Option<&str> {
+        self.act_as_session.as_deref()
     }
 
     /// The `state` sent.
@@ -144,18 +168,24 @@ impl std::fmt::Debug for PendingAuthorization {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingAuthorization")
             .field("redirect_uri", &self.redirect_uri)
+            .field("act_as_session", &self.act_as_session)
             .finish_non_exhaustive()
     }
 }
 
-/// Builds the request: PKCE `S256`, a fresh `state`, and a fresh `nonce` when the scopes include `openid`.
+/// Builds the request: PKCE `S256`, a fresh `state`, and a fresh `nonce` when the scopes include `openid`; for a
+/// Log in as session, at `act_as_endpoint`, with the session and without scopes or `nonce`.
 pub(crate) fn build(
     metadata: &ProviderMetadata,
+    act_as_endpoint: Option<&Url>,
     client_id: &str,
     redirect_uri: &str,
     scopes: &[String],
     options: &AuthorizationOptions,
 ) -> Result<AuthorizationRequest, Error> {
+    if let Some(session) = &options.act_as {
+        return build_act_as(act_as_endpoint, client_id, redirect_uri, session);
+    }
     if let Some((name, _)) = options
         .extra
         .iter()
@@ -203,6 +233,42 @@ pub(crate) fn build(
             nonce,
             verifier: pkce.into_verifier(),
             redirect_uri: redirect_uri.to_string(),
+            act_as_session: None,
+        },
+    })
+}
+
+/// The sign-in of the Log in as session `session`, whose code the Console gives at `endpoint`.
+fn build_act_as(
+    endpoint: Option<&Url>,
+    client_id: &str,
+    redirect_uri: &str,
+    session: &str,
+) -> Result<AuthorizationRequest, Error> {
+    if !is_uuid(session) {
+        return Err(ActAsError::InvalidSession.into());
+    }
+    let mut url = endpoint
+        .ok_or_else(|| Error::Configuration("no act-as endpoint is configured".into()))?
+        .clone();
+    let pkce = Pkce::generate()?;
+    let state = Secret::random(32)?;
+    url.query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("code_challenge", pkce.challenge())
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", state.expose())
+        .append_pair("session", session);
+    Ok(AuthorizationRequest {
+        url,
+        pending: PendingAuthorization {
+            state,
+            nonce: None,
+            verifier: pkce.into_verifier(),
+            redirect_uri: redirect_uri.to_string(),
+            act_as_session: Some(session.to_string()),
         },
     })
 }

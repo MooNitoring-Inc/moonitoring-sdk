@@ -5,11 +5,11 @@ from __future__ import annotations
 import base64
 import dataclasses
 import hashlib
-import re
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .errors import AccessDeniedError, CallbackError, CallbackReason, ConfigurationError, OAuthError
 from .metadata import ProviderMetadata
+from .refusals import is_error_code, printable
 from .secret import Secret
 
 _RESERVED = frozenset(
@@ -25,7 +25,6 @@ _RESERVED = frozenset(
         "client_secret",
     }
 )
-_ERROR_CODE = re.compile(r"^[\x20\x21\x23-\x5b\x5d-\x7e]{1,128}$")
 
 
 def challenge_of(verifier: str) -> str:
@@ -37,27 +36,32 @@ def challenge_of(verifier: str) -> str:
 @dataclasses.dataclass(frozen=True)
 class AuthorizationOptions:
     """What one sign-in asks for, beyond the configuration. ``params`` are other parameters the issuer understands,
-    such as ``ui_locales``; those the client sets itself (``state``, ``nonce``...) are refused."""
+    such as ``ui_locales``; those the client sets itself (``state``, ``nonce``...) are refused.
+
+    ``act_as_session`` starts a Log in as sign-in for the session the Console launched: the browser goes to the
+    configured ``act_as_endpoint``, and ``scopes``, ``prompt``, ``login_hint`` and ``params`` are ignored."""
 
     redirect_uri: str | None = None
     scopes: tuple[str, ...] | None = None
     prompt: str | None = None
     login_hint: str | None = None
     params: tuple[tuple[str, str], ...] = ()
+    act_as_session: str | None = None
 
 
 @dataclasses.dataclass(frozen=True, repr=False)
 class PendingAuthorization:
     """What the callback of one sign-in needs. Keep it for this browser only (a sealed, HttpOnly cookie), for a few
-    minutes at most. Never shown by ``repr``."""
+    minutes at most. Never shown by ``repr``. ``act_as_session`` is the Log in as session it was started for."""
 
     state: Secret
     nonce: Secret | None
     verifier: Secret
     redirect_uri: str
+    act_as_session: str | None = None
 
     def __repr__(self) -> str:
-        return f"PendingAuthorization(redirect_uri={self.redirect_uri!r})"
+        return f"PendingAuthorization(redirect_uri={self.redirect_uri!r}, act_as={self.act_as_session is not None})"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -99,10 +103,33 @@ def build_request(
     if options.login_hint is not None:
         params.append(("login_hint", options.login_hint))
     params.extend(options.params)
-    parts = urlsplit(metadata.authorization_endpoint)
-    query = "&".join(filter(None, [parts.query, urlencode(params)]))
-    url = urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
+    url = with_query(metadata.authorization_endpoint, params)
     return AuthorizationRequest(url, PendingAuthorization(state, nonce, verifier, redirect_uri))
+
+
+def build_act_as_request(endpoint: str, client_id: str, redirect_uri: str, session: str) -> AuthorizationRequest:
+    """A Log in as sign-in at the Console's ``endpoint``: PKCE ``S256``, a fresh ``state`` and the ``session``; no
+    ``nonce`` and no ``scope``."""
+    verifier = Secret.random()
+    state = Secret.random()
+    params = [
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("redirect_uri", redirect_uri),
+        ("code_challenge", challenge_of(verifier.expose())),
+        ("code_challenge_method", "S256"),
+        ("state", state.expose()),
+        ("session", session),
+    ]
+    pending = PendingAuthorization(state, None, verifier, redirect_uri, act_as_session=session)
+    return AuthorizationRequest(with_query(endpoint, params), pending)
+
+
+def with_query(address: str, params: list[tuple[str, str]]) -> str:
+    """``address`` with ``params`` added to its query."""
+    parts = urlsplit(address)
+    query = "&".join(filter(None, [parts.query, urlencode(params)]))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
 
 
 @dataclasses.dataclass(frozen=True, repr=False)
@@ -143,27 +170,21 @@ class CallbackParams:
 
 def check_callback(pending: PendingAuthorization, params: CallbackParams, metadata: ProviderMetadata) -> Secret:
     """The code of a good answer: the ``state`` sent (constant time), the issuer's ``iss`` (required when the issuer
-    announces it, RFC 9207), no ``error``, and a ``code``."""
+    announces it, RFC 9207, except for a Log in as sign-in: the Console sends none), no ``error``, and a ``code``."""
     if params.state is None:
         raise CallbackError(CallbackReason.MISSING_STATE)
     if not pending.state.matches(params.state):
         raise CallbackError(CallbackReason.STATE_MISMATCH)
     if params.iss is not None and params.iss != metadata.issuer:
         raise CallbackError(CallbackReason.ISSUER_MISMATCH)
-    if params.iss is None and metadata.authorization_response_iss_parameter_supported:
+    announced = metadata.authorization_response_iss_parameter_supported and pending.act_as_session is None
+    if params.iss is None and announced:
         raise CallbackError(CallbackReason.MISSING_ISSUER)
     if params.error is not None:
         if params.error == "access_denied":
             raise AccessDeniedError()
-        code = params.error if _ERROR_CODE.match(params.error) else "invalid_error_code"
+        code = params.error if is_error_code(params.error) else "invalid_error_code"
         raise OAuthError(code, printable(params.error_description))
     if params.code is None or not params.code.expose():
         raise CallbackError(CallbackReason.MISSING_CODE)
     return params.code
-
-
-def printable(text: str | None) -> str | None:
-    """A server's text, cut short and without control characters, before it enters an error message."""
-    if text is None:
-        return None
-    return "".join(character for character in text if character.isprintable())[:300]

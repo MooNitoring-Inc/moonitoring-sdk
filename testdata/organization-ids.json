@@ -1,0 +1,20 @@
+{
+  "description": "Organization ids. Every package accepts only `valid` (the UUID of the access contract: 36 characters, hexadecimal digits in either case, dashes at 8, 13, 18 and 23): a switch to an `invalid` one is refused before anything is sent, and an `invalid` `active_organization` in a token answer is dropped, as if absent.",
+  "valid": [
+    "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+    "6F1C2D3E-4A5B-4C6D-8E9F-0A1B2C3D4E5F"
+  ],
+  "invalid": [
+    "",
+    "o1",
+    "farm-1",
+    "6f1c2d3e4a5b4c6d8e9f0a1b2c3d4e5f",
+    "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5",
+    "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f0",
+    "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5g",
+    "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4é5f",
+    "{6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f}",
+    "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f&x=1",
+    " 6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"
+  ]
+}

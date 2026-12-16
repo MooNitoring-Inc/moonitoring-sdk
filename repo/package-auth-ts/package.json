@@ -1,6 +1,6 @@
 {
   "name": "@moonitoring/auth",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Sign in with MooNitoring for any JavaScript runtime with Web standard APIs: Cloudflare Workers, Deno, Bun, Node 20+. Discovery, PKCE, the callback checks, the ID token, refresh, revocation and userinfo.",
   "license": "Apache-2.0",
   "author": "MooNitoring, Inc.",

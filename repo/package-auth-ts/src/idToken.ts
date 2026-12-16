@@ -2,6 +2,7 @@ import { decodeProtectedHeader, errors, jwtVerify, type JWTPayload, type JWTVeri
 import { sameValue } from './compare.ts'
 import type { ProviderMetadata } from './discovery.ts'
 import { fail, MoonitoringAuthError } from './errors.ts'
+import { isCallerError } from './http.ts'
 
 /** Accepted when the issuer names none: never `none`, never a shared secret. */
 const DEFAULT_ALGORITHMS = ['ES256', 'RS256', 'EdDSA']
@@ -29,6 +30,12 @@ export interface Expected {
   clockTolerance: number
 }
 
+/** The algorithms a token of the issuer may be signed with: the asymmetric ones it announces, else ES256, RS256, EdDSA. */
+export function acceptedAlgorithms(metadata: ProviderMetadata): string[] {
+  const announced = metadata.id_token_signing_alg_values_supported ?? []
+  return (announced.length > 0 ? announced : DEFAULT_ALGORITHMS).filter(alg => ASYMMETRIC.has(alg))
+}
+
 /**
  * Verifies the signature with the issuer's keys (an asymmetric algorithm the issuer announces), then `iss`, `aud`,
  * `azp`, `exp`, `nbf`, `iat` and `nonce`. Returns the claims and the algorithm that signed them.
@@ -39,8 +46,7 @@ export async function verifyIdToken(
   keys: JWTVerifyGetKey,
   expected: Expected,
 ): Promise<{ claims: IdTokenClaims, alg: string }> {
-  const announced = metadata.id_token_signing_alg_values_supported ?? []
-  const algorithms = (announced.length > 0 ? announced : DEFAULT_ALGORITHMS).filter(alg => ASYMMETRIC.has(alg))
+  const algorithms = acceptedAlgorithms(metadata)
   let alg: unknown
   try {
     alg = decodeProtectedHeader(token).alg
@@ -62,6 +68,7 @@ export async function verifyIdToken(
     }))
   }
   catch (error) {
+    if (isCallerError(error)) throw error
     throw refusal(error)
   }
   const claims = payload as IdTokenClaims

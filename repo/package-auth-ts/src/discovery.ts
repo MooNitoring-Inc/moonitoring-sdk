@@ -1,6 +1,6 @@
 import * as oauth from 'oauth4webapi'
 import { isLoopback } from './environment.ts'
-import { fail } from './errors.ts'
+import { fail, MoonitoringAuthError } from './errors.ts'
 import { fromOAuth } from './oauthErrors.ts'
 
 /** The issuer's metadata, with what this package uses. */
@@ -30,12 +30,17 @@ export async function discover(issuer: string, options: oauth.DiscoveryRequestOp
   }
   catch (error) {
     const refusal = fromOAuth(error, 'discovery')
-    if (refusal.code === 'status') throw refusal
+    if (!(refusal instanceof MoonitoringAuthError) || refusal.code === 'status') throw refusal
     fail('discovery', 'the issuer\'s metadata was refused')
   }
   return checkMetadata(document as unknown as Record<string, unknown>, issuer)
 }
 
+/**
+ * Checks the issuer's metadata, discovered or given by the app: it names `issuer` exactly, has the authorization and
+ * token endpoints, supports PKCE `S256` when it announces methods, and names only https endpoints (or loopback ones
+ * for a loopback issuer).
+ */
 export function checkMetadata(document: Record<string, unknown>, issuer: string): ProviderMetadata {
   const metadata = document as unknown as ProviderMetadata
   if (metadata.issuer !== issuer) fail('discovery', 'the document names another issuer')

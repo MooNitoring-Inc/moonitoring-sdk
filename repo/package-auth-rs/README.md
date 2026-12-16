@@ -6,12 +6,12 @@ discovery document, so it works against any compliant issuer; by default that is
 
 ```toml
 [dependencies]
-moonitoring-auth = { version = "0.1", features = ["native"] }   # a desktop app
-# moonitoring-auth = { version = "0.1", features = ["web"] }    # a web app's server
+moonitoring-auth = { version = "0.2", features = ["native"] }   # a desktop app
+# moonitoring-auth = { version = "0.2", features = ["web"] }    # a web app's server
 ```
 
 Rust 1.88 or later. TLS through rustls. A workspace that also depends on another crate named `moonitoring-auth`
-renames one of them: `moonitoring-sdk-auth = { package = "moonitoring-auth", version = "0.1" }`.
+renames one of them: `moonitoring-sdk-auth = { package = "moonitoring-auth", version = "0.2" }`.
 
 ## A native app
 
@@ -51,37 +51,117 @@ let session_cookie = sealer.seal_session(&WebSession::from_sign_in(&tokens)?)?;
 // redirect to return_to, always a path of this site
 ```
 
-## Stage
+## The Organization
 
-`ClientConfig::new("my-app").environment(Environment::Stage)`. Stage's hosts admit only MooNitoring's testers; add the
-header your access needs with `ClientConfig::header(name, Secret::new(value))`.
+**The tokens say which Organization they act in**: `tokens.active_organization()`, a UUID as the contract says
+(anything else is dropped). It is `None` when the person belongs to several and has not chosen; the app asks which one and switches to it:
+
+```rust
+let tokens = client.switch_organization(tokens.refresh_token().unwrap(), &organization_id).await?;
+// a web app: session = session.refreshed(&tokens)?
+```
+
+A switch is a refresh that names the Organization (`organization_id`): the refresh token rotates, so keep the new one.
+A plain `refresh` keeps the Organization of the chain. `WebSession` keeps it too (`active_organization()`).
+
+## Refusals
+
+**What the issuer refuses comes back with its own code**: `Error::OAuth(OAuthError)`, with `error()` as received,
+`kind()` normalized (`OAuthErrorKind::InvalidGrant`, `InvalidClient`, `OrganizationNotAdmitted`,
+`RefusedWhileActingAs`…), `description()`, and MooNitoring's `refusal()` (`blocked`, `not_listed`, `not_installed`,
+`inactive`, `not_a_member`) and `reason()` (the rule's, with `blocked`). A `429` is `Error::TooManyRequests` with the
+`Retry-After` the issuer gave.
+
+```rust
+match client.switch_organization(&refresh_token, &organization_id).await {
+    Err(Error::OAuth(refused)) if refused.kind() == OAuthErrorKind::OrganizationNotAdmitted => {
+        // the session stays as it was; say why, from refused.refusal() and refused.reason()
+    }
+    other => { /* ... */ }
+}
+```
+
+## Log in as
+
+**A member of MooNitoring's staff can sign in to a first-party web app as a person**, for at most 30 minutes, from
+the Console. Third-party apps and native apps are never launched this way. The Console opens the app's launch address
+with `session=<id>`; the app's server starts a sign-in for that session, whose code comes from the Console's
+`/act-as/authorize` instead of the authorization endpoint:
+
+```rust
+let client = Client::discover(config.act_as_endpoint(console_act_as_authorize)).await?;
+
+// GET /auth/act-as?session=..
+let request = client.authorization_request(AuthorizationOptions::default().act_as(session))?;
+// seal request.pending() and redirect, as for a sign-in
+
+// GET /auth/callback, unchanged
+let tokens = client.finish_sign_in(&pending, &callback).await?;
+let act_as = tokens.act_as().unwrap(); // session(), subject() the person, actor() the staff member, ends_at()
+```
+
+The session's access token is verified: signed by the issuer, an Organization token (`aud`) of the answer's
+Organization (`org`), for this app, for this session, with the member of staff in `act`. It has **no refresh token** and is never renewed: `WebSession::has_ended()` says when it is over, and
+`WebSession::revocation()` gives the access token to revoke at "End" (the refresh token for a person's session). A
+person's sign-in that comes back with a session's token, or the reverse, is refused (`Error::ActAs`).
+
+## Stage, IAP and other gates
+
+`ClientConfig::new("my-app").environment(Environment::Stage)`. Stage's hosts admit only MooNitoring's testers, behind
+Identity-Aware Proxy. **A header whose value expires** goes in a `HeaderSource`, called before every call to the
+issuer (discovery, keys, token, revocation, userinfo):
+
+```rust
+let config = ClientConfig::new("my-app")
+    .environment(Environment::Stage)
+    .header_source(move || {
+        let gate = gate.clone(); // your own cache of the ID token, renewed before it expires
+        async move {
+            let id_token = gate.id_token().await.map_err(|_| Error::HeaderSource("no ID token".into()))?;
+            Ok(vec![("proxy-authorization".into(), Secret::new(format!("Bearer {id_token}")))])
+        }
+    });
+```
+
+A fixed header goes in `ClientConfig::header(name, Secret::new(value))`; a source's header replaces a fixed one of
+the same name. **Neither may set `Authorization`, `Host`, `Content-Length` or `Content-Type`**, which the client sets
+itself: a gate's credential goes in `Proxy-Authorization`. **A server that reaches the issuer's endpoints at an
+address of its own** gives the metadata instead of discovering it:
+`Client::with_metadata(config, ProviderMetadata::from_json(document)?)`. The document is checked as a discovered one
+(it names the configured issuer, and only `https` endpoints) and must announce
+`authorization_response_iss_parameter_supported`, so that a callback without `iss` is refused.
 
 ## Public API
 
 | | |
 | --- | --- |
-| `ClientConfig` | `new(client_id)`, `client_secret`, `redirect_uri`, `scopes` (`openid profile email`), `environment` (`Production`), `issuer`, `timeout`, `clock_skew`, `header` |
-| `Client` | `discover(config)`, `authorization_request(options)`, `finish_sign_in(pending, callback)`, `refresh(token)`, `refresh_with(token, params)`, `revoke(token, hint)`, `userinfo(token)`, `userinfo_of(token, subject)`, `verify_id_token(token, nonce)`, `metadata()` |
-| `AuthorizationOptions` | `redirect_uri`, `scopes`, `prompt`, `login_hint`, `param` |
-| `AuthorizationRequest`, `PendingAuthorization` | the address for the browser, and what the callback needs (`restore` rebuilds it) |
+| `ClientConfig` | `new(client_id)`, `client_secret`, `redirect_uri`, `scopes` (`openid profile email`), `environment` (`Production`), `issuer`, `timeout`, `clock_skew`, `header`, `header_source`, `act_as_endpoint` |
+| `Client` | `discover(config)`, `with_metadata(config, metadata)`, `authorization_request(options)`, `finish_sign_in(pending, callback)`, `refresh(token)`, `refresh_with(token, params)`, `switch_organization(token, organization_id)`, `revoke(token, hint)`, `userinfo(token)`, `userinfo_of(token, subject)`, `verify_id_token(token, nonce)`, `metadata()` |
+| `AuthorizationOptions` | `redirect_uri`, `scopes`, `prompt`, `login_hint`, `param`, `act_as` |
+| `AuthorizationRequest`, `PendingAuthorization` | the address for the browser, and what the callback needs (`restore` rebuilds it, `for_act_as` marks a Log in as sign-in) |
 | `CallbackParams` | `from_query`, `from_url`: a repeated parameter is refused |
-| `Tokens`, `IdTokenClaims`, `UserInfo` | results; `Tokens` never shows a token in `Debug` |
-| `Secret`, `Pkce`, `Issuer`, `Environment`, `ProviderMetadata` | values |
+| `Tokens`, `IdTokenClaims`, `UserInfo`, `ActAs` | results; `Tokens` never shows a token in `Debug`; `active_organization()`, `act_as()` |
+| `Secret`, `Pkce`, `Issuer`, `Environment`, `ProviderMetadata` | values; `ProviderMetadata::from_json` |
+| `HeaderSource`, `HeaderFuture` | headers made before every call |
 | `native`: `NativeSignIn`, `Client::sign_in_with_browser`, `LoopbackListener`, `Browser`, `SystemBrowser` | the native flow (RFC 8252) |
-| `web`: `CookieSealer`, `WebSession`, `safe_return_to` | the web flow |
-| `Error`, `CallbackError`, `IdTokenError` | why something was refused |
+| `web`: `CookieSealer`, `WebSession`, `safe_return_to` | the web flow; `WebSession::active_organization`, `act_as`, `has_ended`, `revocation` |
+| `Error`, `OAuthError`, `OAuthErrorKind`, `CallbackError`, `IdTokenError`, `ActAsError` | why something was refused |
 
 **What is refused**: a wrong or missing `state` (compared in constant time), a repeated parameter, an `iss` of another
 issuer or a missing one when the issuer announces it (RFC 9207), an ID token with another `nonce` or none, another
 `iss` or `aud`, several audiences without this client as `azp`, expired or not yet valid, without `iat`, signed with
 an unknown key, `none` or a shared secret, a discovery document of another issuer or with plain-http endpoints, a
-redirect from any endpoint, an answer larger than 256 KiB, and a return path to another site.
+redirect from any endpoint, an answer larger than 256 KiB, a return path to another site, an Organization id or a
+Log in as session that is not a UUID, a Log in as token that is not the session's (another `iss`, `aud`, `org`,
+`sid` or `client_id`, no `act`, expired, an unknown key), a person's sign-in or renewal answered with a session's
+token and the reverse, a header the client sets itself, and given metadata that does not announce `iss`.
 
 ## Layout
 
 A client library: `src/lib.rs` exposes the API; one module per concept (`discovery`, `authorization`, `callback`,
-`id_token`, `jwks`, `tokens`…), `native/` and `web/` behind their features. Tests across modules are in `tests/`,
-against the fake issuer of `tests/common/mod.rs`.
+`id_token`, `jwks`, `tokens`, `act_as`, `headers`…), `native/` and `web/` behind their features. Tests across modules
+are in `tests/`, against the fake issuer of `tests/common/mod.rs`; `src/http.rs` reads the shared refusals of
+`testdata/refusals.json`.
 
 ## Development
 

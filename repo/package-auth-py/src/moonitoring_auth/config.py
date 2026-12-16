@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Awaitable, Callable, Mapping
 
 from .environment import Environment, Issuer
 from .secret import Secret
 
 DEFAULT_SCOPES = ("openid", "profile", "email")
+
+#: A function called before every call to the issuer, whose headers are added to that call. It returns them, or (for
+#: an :class:`~moonitoring_auth.AsyncClient` only) an awaitable of them.
+HeaderSource = Callable[[], Mapping[str, str] | Awaitable[Mapping[str, str]]]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -20,8 +25,14 @@ class ClientConfig:
         ClientConfig("my-desktop-app", environment=Environment.STAGE)
 
     ``client_secret`` is for a web app's server only, never for an app that runs on the person's computer or in their
-    browser. ``headers`` go with every call to the issuer, such as the one an app adds to pass the Identity-Aware
-    Proxy in front of stage.
+    browser. ``headers`` go with every call to the issuer, such as the one an app adds to pass a gate in front of it.
+
+    ``header_source`` is called before every call to the issuer (discovery, keys, token, revocation, userinfo); its
+    headers are added after ``headers`` and win over one of the same name. It is how an app sends a credential it
+    renews, such as ``Proxy-Authorization``. What it raises reaches the caller unchanged.
+
+    ``act_as_endpoint`` is the Console's ``/act-as/authorize`` address, for a first-party web app that can be
+    launched for Log in as: https, or http on a loopback address for a loopback issuer.
     """
 
     client_id: str
@@ -33,6 +44,8 @@ class ClientConfig:
     timeout: float = 30.0
     clock_skew: int = 60
     headers: tuple[tuple[str, Secret], ...] = ()
+    header_source: HeaderSource | None = None
+    act_as_endpoint: str | None = None
 
     @property
     def resolved_issuer(self) -> Issuer:

@@ -5,6 +5,7 @@ export type AuthErrorCode
     | 'unreachable'
     | 'timeout'
     | 'status'
+    | 'too_many_requests'
     | 'oauth'
     | 'invalid_response'
     | 'missing_state'
@@ -28,19 +29,75 @@ export type AuthErrorCode
     | 'id_token_nonce'
     | 'id_token_missing_claim'
     | 'subject_mismatch'
+    | 'act_as_invalid_session'
+    | 'act_as_missing'
+    | 'act_as_unexpected'
+    | 'act_as_session_mismatch'
+    | 'act_as_invalid_token'
+    | 'act_as_ended'
 
-/** An error of Sign in with MooNitoring. `code` says why; `oauthError` is the server's OAuth error code, if any. */
+/**
+ * The kind of an issuer's refusal, whatever form it came in: an RFC 6749 code, or the slug of a Problem Details
+ * type (`organization-not-admitted` is `organization_not_admitted`). `other` for a code this package does not know.
+ */
+export type OAuthErrorKind
+  = | 'invalid_request'
+    | 'invalid_client'
+    | 'invalid_grant'
+    | 'unauthorized_client'
+    | 'unsupported_grant_type'
+    | 'invalid_scope'
+    | 'invalid_target'
+    | 'access_denied'
+    | 'server_error'
+    | 'temporarily_unavailable'
+    | 'organization_not_admitted'
+    | 'reauthentication_required'
+    | 'refused_while_acting_as'
+    | 'other'
+
+/** What an issuer's refusal says beyond its code; every field is cleaned before it is kept. */
+export interface RefusalDetails {
+  oauthKind?: OAuthErrorKind
+  /** `error_description`, or the Problem's `title`: no control characters, at most 300 characters. */
+  description?: string
+  /** Why an Organization did not admit the app: `blocked`, `not_listed`, `not_installed`, `inactive`, `not_a_member`. */
+  refusal?: string
+  /** The reason of a `blocked` refusal, as the Organization wrote it. */
+  reason?: string
+  /** The Organization a Problem names, when it is a UUID. */
+  organization?: string
+  /** With `too_many_requests`: the seconds to wait, when the issuer said. */
+  retryAfter?: number
+}
+
+/**
+ * An error of Sign in with MooNitoring. `code` says why; `oauthError` is the server's OAuth error code, if any, and
+ * `oauthKind` its normalized kind.
+ */
 export class MoonitoringAuthError extends Error {
   readonly code: AuthErrorCode
   readonly oauthError?: string
   readonly status?: number
+  readonly oauthKind?: OAuthErrorKind
+  readonly description?: string
+  readonly refusal?: string
+  readonly reason?: string
+  readonly organization?: string
+  readonly retryAfter?: number
 
-  constructor(code: AuthErrorCode, message: string, oauthError?: string, status?: number) {
+  constructor(code: AuthErrorCode, message: string, oauthError?: string, status?: number, details: RefusalDetails = {}) {
     super(message)
     this.name = 'MoonitoringAuthError'
     this.code = code
     this.oauthError = oauthError
     this.status = status
+    this.oauthKind = details.oauthKind
+    this.description = details.description
+    this.refusal = details.refusal
+    this.reason = details.reason
+    this.organization = details.organization
+    this.retryAfter = details.retryAfter
   }
 }
 

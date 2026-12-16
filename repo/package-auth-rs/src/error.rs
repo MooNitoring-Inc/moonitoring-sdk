@@ -20,7 +20,7 @@ pub enum Error {
         /// What failed.
         detail: String,
     },
-    /// An endpoint answered with an unexpected status and no OAuth error.
+    /// An endpoint answered with an unexpected status and no error code of the issuer.
     #[error("the {endpoint} endpoint answered with status {status}")]
     Status {
         /// Which endpoint.
@@ -28,15 +28,18 @@ pub enum Error {
         /// The HTTP status.
         status: u16,
     },
-    /// The authorization server refused the request with an OAuth error, such as `invalid_grant` when a refresh
-    /// token was revoked or has expired.
-    #[error("the authorization server refused the request: {error}")]
-    OAuth {
-        /// The OAuth error code.
-        error: String,
-        /// The server's description, when it gave one.
-        description: Option<String>,
+    /// The issuer is receiving too many requests (429): try again after `retry_after`, when it said.
+    #[error("the {endpoint} endpoint is receiving too many requests")]
+    TooManyRequests {
+        /// Which endpoint.
+        endpoint: &'static str,
+        /// The wait the issuer asked for in `Retry-After`, when it gave a number of seconds.
+        retry_after: Option<Duration>,
     },
+    /// The authorization server refused the request with its own error code, such as `invalid_grant` when a refresh
+    /// token was revoked or `organization_not_admitted` when the app may not work in that Organization.
+    #[error("{0}")]
+    OAuth(Box<OAuthError>),
     /// An endpoint answered something this client cannot use.
     #[error("the {endpoint} endpoint answered something unusable: {detail}")]
     InvalidResponse {
@@ -54,6 +57,13 @@ pub enum Error {
     /// The ID token was refused.
     #[error("the ID token was refused: {0}")]
     IdToken(#[from] IdTokenError),
+    /// A Log in as sign-in, or its session, was refused.
+    #[error("the Log in as session was refused: {0}")]
+    ActAs(#[from] ActAsError),
+    /// The application's [`HeaderSource`](crate::HeaderSource) could not give the headers of a call. Return it from
+    /// your own source, with a message that carries no secret.
+    #[error("the headers of a call could not be made: {0}")]
+    HeaderSource(String),
     /// The person did not come back from the browser in time.
     #[error("the sign-in did not complete within {0:?}")]
     TimedOut(Duration),
@@ -66,6 +76,161 @@ pub enum Error {
     /// The operating system gave no random bytes.
     #[error("the operating system gave no random bytes")]
     Random,
+}
+
+impl Error {
+    /// The issuer's refusal, when this is one.
+    pub fn oauth(&self) -> Option<&OAuthError> {
+        match self {
+            Self::OAuth(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// What the issuer refused, as it said it: an error of RFC 6749 (`error`, `error_description`) with the members
+/// MooNitoring adds (`refusal`, `reason`), or a MooNitoring Problem Details (`urn:moonitoring:problem:<slug>`).
+/// Every text is the issuer's, cut short and without control characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthError {
+    pub(crate) error: String,
+    pub(crate) description: Option<String>,
+    pub(crate) refusal: Option<String>,
+    pub(crate) reason: Option<String>,
+    pub(crate) organization: Option<String>,
+    pub(crate) status: Option<u16>,
+}
+
+impl OAuthError {
+    /// The error code as received, such as `invalid_grant`, or the slug of a Problem Details type, such as
+    /// `refused-while-acting-as`.
+    pub fn error(&self) -> &str {
+        &self.error
+    }
+
+    /// The code, normalized: the same for the RFC 6749 spelling and the Problem Details one.
+    pub fn kind(&self) -> OAuthErrorKind {
+        OAuthErrorKind::of(&self.error)
+    }
+
+    /// `error_description`, or the `title` of a Problem Details.
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+
+    /// With `organization_not_admitted`, why: `blocked`, `not_listed`, `not_installed`, `inactive` or
+    /// `not_a_member`.
+    pub fn refusal(&self) -> Option<&str> {
+        self.refusal.as_deref()
+    }
+
+    /// With the refusal `blocked`, the reason of the rule, written by whoever set it.
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    /// The Organization refused, when a Problem Details names it.
+    pub fn organization(&self) -> Option<&str> {
+        self.organization.as_deref()
+    }
+
+    /// The HTTP status of the answer; none for an error the browser brought back to the callback.
+    pub fn status(&self) -> Option<u16> {
+        self.status
+    }
+}
+
+impl std::fmt::Display for OAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the authorization server refused the request: {}",
+            self.error
+        )?;
+        if let Some(refusal) = &self.refusal {
+            write!(f, " ({refusal})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for OAuthError {}
+
+/// The error codes an application acts on, whichever spelling the issuer used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OAuthErrorKind {
+    /// `invalid_request`.
+    InvalidRequest,
+    /// `invalid_client`: the app's credentials, or the app itself (disabled, suspended), are refused. Never the
+    /// person's doing.
+    InvalidClient,
+    /// `invalid_grant`: the code or the refresh token is no longer accepted; the person signs in again.
+    InvalidGrant,
+    /// `unauthorized_client`.
+    UnauthorizedClient,
+    /// `unsupported_grant_type`.
+    UnsupportedGrantType,
+    /// `invalid_scope`.
+    InvalidScope,
+    /// `invalid_target` (RFC 8707).
+    InvalidTarget,
+    /// `access_denied`.
+    AccessDenied,
+    /// `server_error`.
+    ServerError,
+    /// `temporarily_unavailable`.
+    TemporarilyUnavailable,
+    /// `organization_not_admitted`: the app may not work in that Organization; see
+    /// [`OAuthError::refusal`].
+    OrganizationNotAdmitted,
+    /// `reauthentication-required`: the action needs a sign-in at most five minutes old.
+    ReauthenticationRequired,
+    /// `refused-while-acting-as`: not allowed during a Log in as session.
+    RefusedWhileActingAs,
+    /// A code this client does not know; read [`OAuthError::error`].
+    Other,
+}
+
+impl OAuthErrorKind {
+    fn of(code: &str) -> Self {
+        match code.replace('-', "_").as_str() {
+            "invalid_request" => Self::InvalidRequest,
+            "invalid_client" => Self::InvalidClient,
+            "invalid_grant" => Self::InvalidGrant,
+            "unauthorized_client" => Self::UnauthorizedClient,
+            "unsupported_grant_type" => Self::UnsupportedGrantType,
+            "invalid_scope" => Self::InvalidScope,
+            "invalid_target" => Self::InvalidTarget,
+            "access_denied" => Self::AccessDenied,
+            "server_error" => Self::ServerError,
+            "temporarily_unavailable" => Self::TemporarilyUnavailable,
+            "organization_not_admitted" => Self::OrganizationNotAdmitted,
+            "reauthentication_required" => Self::ReauthenticationRequired,
+            "refused_while_acting_as" => Self::RefusedWhileActingAs,
+            _ => Self::Other,
+        }
+    }
+
+    /// The normalized code, in snake case, as every package of the SDK names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::InvalidClient => "invalid_client",
+            Self::InvalidGrant => "invalid_grant",
+            Self::UnauthorizedClient => "unauthorized_client",
+            Self::UnsupportedGrantType => "unsupported_grant_type",
+            Self::InvalidScope => "invalid_scope",
+            Self::InvalidTarget => "invalid_target",
+            Self::AccessDenied => "access_denied",
+            Self::ServerError => "server_error",
+            Self::TemporarilyUnavailable => "temporarily_unavailable",
+            Self::OrganizationNotAdmitted => "organization_not_admitted",
+            Self::ReauthenticationRequired => "reauthentication_required",
+            Self::RefusedWhileActingAs => "refused_while_acting_as",
+            Self::Other => "other",
+        }
+    }
 }
 
 /// Why the answer the browser brought back was refused.
@@ -138,4 +303,28 @@ pub enum IdTokenError {
     /// The `userinfo` answer names another person than the ID token.
     #[error("the userinfo answer is about another subject")]
     SubjectMismatch,
+}
+
+/// Why a Log in as sign-in, or its session, was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ActAsError {
+    /// The launch named no session id `access` could have given (a UUID).
+    #[error("the launch names no Log in as session")]
+    InvalidSession,
+    /// A Log in as sign-in got a person's own token instead of the session's.
+    #[error("the answer is not the token of a Log in as session")]
+    Missing,
+    /// A person's sign-in got the token of a Log in as session.
+    #[error("a person's sign-in got the token of a Log in as session")]
+    Unexpected,
+    /// The token belongs to another session than the one launched.
+    #[error("the token belongs to another Log in as session")]
+    SessionMismatch,
+    /// The session's access token is not one the issuer signed for this app and this session.
+    #[error("the token of the Log in as session is not valid")]
+    InvalidToken,
+    /// The session has ended: it is never renewed.
+    #[error("the Log in as session has ended")]
+    Ended,
 }

@@ -1,10 +1,18 @@
 /** The server routes of the module on a real h3 server, against the fake issuer. */
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { createApp, createRouter, eventHandler, toNodeListener } from 'h3'
+import { createApp, createRouter, eventHandler, toNodeListener, useSession } from 'h3'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { createAuthHandlers, type AuthHandlers } from '../src/runtime/server/lib/handlers'
-import { CLIENT_ID, CLIENT_SECRET, startFakeIssuer, SUBJECT, type FakeIssuer, type IdTokenMode } from './fakeIssuer'
+import { combineHeaders } from '../src/runtime/server/lib/client'
+import { createAuthHandlers, type AuthHandlers, type HandlerConfig } from '../src/runtime/server/lib/handlers'
+import headerNames from '../../../testdata/headers.json' with { type: 'json' }
+import {
+  CLIENT_ID, CLIENT_SECRET, ORGANIZATION, OTHER_ORGANIZATION, SESSION, STAFF, startFakeIssuer, SUBJECT,
+  type ActAsMode, type FakeIssuer, type IdTokenMode,
+} from './fakeIssuer'
+
+const PASSWORD = 'a-test-password-of-at-least-32-characters'
+const SAME_SITE = { 'sec-fetch-site': 'same-origin' }
 
 let fake: FakeIssuer
 let app: Server
@@ -12,21 +20,32 @@ let base: string
 let handlers: AuthHandlers
 const jar = new Map<string, string>()
 
-async function startApp(options: { clientSecret?: string } = {}) {
+async function startApp(options: Partial<HandlerConfig> = {}) {
   handlers = createAuthHandlers({
     clientId: CLIENT_ID,
-    clientSecret: options.clientSecret,
     issuer: fake.issuer,
     redirectUri: 'http://127.0.0.1/auth/callback',
-    sessionPassword: 'a-test-password-of-at-least-32-characters',
+    sessionPassword: PASSWORD,
     secureCookies: false,
+    ...options,
   })
   const router = createRouter()
     .get('/auth/login', eventHandler(event => handlers.login(event)))
+    .get('/auth/act-as', eventHandler(event => handlers.actAs(event)))
     .get('/auth/callback', eventHandler(event => handlers.callback(event)))
     .post('/auth/logout', eventHandler(event => handlers.logout(event)))
+    .post('/auth/organization', eventHandler(event => handlers.organization(event)))
     .get('/auth/session', eventHandler(event => handlers.session(event)))
     .get('/api/token', eventHandler(async event => ({ token: await handlers.accessToken(event) })))
+    .get('/api/session', eventHandler(async event => ({ session: await handlers.getSession(event) })))
+    // A session sealed by version 0.1.0, which had no Organization and no Log in as.
+    .get('/test/old-session', eventHandler(async (event) => {
+      const session = await useSession(event, { name: 'moonitoring-session', password: PASSWORD, cookie: { secure: false } })
+      await session.update({
+        accessToken: 'access-0', refreshToken: 'refresh-0', expiresAt: Math.floor(Date.now() / 1000) + 900, user: { sub: SUBJECT },
+      })
+      return 'sealed'
+    }))
   app = createServer(toNodeListener(createApp().use(router)))
   await new Promise<void>(resolve => app.listen(0, '127.0.0.1', resolve))
   base = `http://127.0.0.1:${(app.address() as AddressInfo).port}`
@@ -63,6 +82,33 @@ async function errorCode(response: Response): Promise<string | undefined> {
   return ((await response.json()) as { data?: { code?: string } }).data?.code
 }
 
+async function restart(options: Partial<HandlerConfig> = {}) {
+  await new Promise(resolve => app.close(resolve))
+  await startApp(options)
+}
+
+async function session() {
+  return (await browse('/auth/session')).json()
+}
+
+const SIGNED_OUT = { user: null, activeOrganization: null, actAs: null }
+
+/** The Console's launch address, the Console's page, then the callback with the answer `rewrite` gives. */
+async function actAs(rewrite: (query: URLSearchParams) => URLSearchParams = query => query) {
+  const start = await browse(`/auth/act-as?session=${SESSION}`)
+  expect(start.status).toBe(302)
+  const answer = rewrite(new URLSearchParams(fake.authorizeActAs(start.headers.get('location')!)))
+  return browse(`/auth/callback?${answer}`)
+}
+
+function switchTo(organizationId: unknown, headers: Record<string, string> = SAME_SITE) {
+  return browse('/auth/organization', {
+    method: 'POST',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ organizationId }),
+  })
+}
+
 beforeEach(async () => {
   jar.clear()
   fake = await startFakeIssuer()
@@ -82,8 +128,9 @@ describe('a sign-in', () => {
     const cookies = [...jar.values()].join(' ')
     expect(cookies).not.toContain('access-0')
     expect(cookies).not.toContain('refresh-0')
-    const session = await (await browse('/auth/session')).json()
-    expect(session).toEqual({ user: { sub: SUBJECT, name: 'A Person', email: 'person@example.com' } })
+    expect(await session()).toEqual({
+      user: { sub: SUBJECT, name: 'A Person', email: 'person@example.com' }, activeOrganization: ORGANIZATION, actAs: null,
+    })
   })
 
   it('sends PKCE S256, state, nonce and the scopes', async () => {
@@ -106,8 +153,7 @@ describe('a sign-in', () => {
   )
 
   it('authenticates a confidential client with its secret', async () => {
-    await new Promise(resolve => app.close(resolve))
-    await startApp({ clientSecret: CLIENT_SECRET })
+    await restart({ clientSecret: CLIENT_SECRET })
     expect((await signIn()).status).toBe(302)
     expect(fake.knobs.basicAuthSeen).toBe(true)
   })
@@ -124,7 +170,7 @@ describe('a sign-in', () => {
     await signIn()
     fake.knobs.refreshCounter = 99
     expect(await (await browse('/api/token')).json()).toEqual({ token: null })
-    expect(await (await browse('/auth/session')).json()).toEqual({ user: null })
+    expect(await session()).toEqual(SIGNED_OUT)
   })
 
   it('signs out only from this site, revoking the refresh token', async () => {
@@ -136,7 +182,7 @@ describe('a sign-in', () => {
     const own = await browse('/auth/logout', { method: 'POST', headers: { 'sec-fetch-site': 'same-origin' } })
     expect(own.status).toBe(204)
     expect(fake.knobs.revoked).toEqual(['refresh-0'])
-    expect(await (await browse('/auth/session')).json()).toEqual({ user: null })
+    expect(await session()).toEqual(SIGNED_OUT)
   })
 
   it('passes an extra header to the issuer', async () => {
@@ -145,7 +191,7 @@ describe('a sign-in', () => {
       clientId: CLIENT_ID,
       issuer: fake.issuer,
       redirectUri: 'http://127.0.0.1/auth/callback',
-      sessionPassword: 'a-test-password-of-at-least-32-characters',
+      sessionPassword: PASSWORD,
       headers: { 'x-gate': 'pass' },
     })
     await handlers.auth.metadata()
@@ -170,7 +216,7 @@ describe('refusals', () => {
     const response = await signIn(rewrite)
     expect(response.status).toBe(400)
     expect(await errorCode(response)).toBe(code)
-    expect(await (await browse('/auth/session')).json()).toEqual({ user: null })
+    expect(await session()).toEqual(SIGNED_OUT)
   })
 
   it('reports a declined sign-in', async () => {
@@ -206,5 +252,261 @@ describe('refusals', () => {
   it('falls back to the OAuth metadata', async () => {
     fake.knobs.openidDocument = false
     await expect(handlers.auth.metadata()).resolves.toMatchObject({ issuer: fake.issuer })
+  })
+})
+
+describe('the active Organization', () => {
+  it('is absent when the person chose none', async () => {
+    fake.knobs.activeOrganization = undefined
+    await signIn()
+    expect((await session()).activeOrganization).toBeNull()
+  })
+
+  it('switches from this site only, and the session follows', async () => {
+    await signIn()
+    expect((await switchTo(OTHER_ORGANIZATION, { 'sec-fetch-site': 'cross-site' })).status).toBe(403)
+    const switched = await switchTo(OTHER_ORGANIZATION)
+    expect(switched.status).toBe(200)
+    expect(await switched.json()).toEqual({ activeOrganization: OTHER_ORGANIZATION })
+    expect((await session()).activeOrganization).toBe(OTHER_ORGANIZATION)
+    expect(await (await browse('/api/token')).json()).toEqual({ token: 'access-1' })
+  })
+
+  it('needs a session and an id that is a UUID', async () => {
+    expect((await switchTo(OTHER_ORGANIZATION)).status).toBe(401)
+    await signIn()
+    expect((await switchTo('not-a-uuid')).status).toBe(400)
+    expect((await switchTo(42)).status).toBe(400)
+    expect(fake.knobs.refreshCounter).toBe(0)
+  })
+
+  it('answers a refused switch with the refusal, and the session stays as it was', async () => {
+    await signIn()
+    fake.knobs.refuseSwitch = true
+    const refused = await switchTo(OTHER_ORGANIZATION)
+    expect(refused.status).toBe(403)
+    expect(((await refused.json()) as { data: unknown }).data).toEqual({
+      code: 'oauth', oauthError: 'organization_not_admitted', refusal: 'blocked', reason: 'Only insurance brokers',
+    })
+    expect((await session()).activeOrganization).toBe(ORGANIZATION)
+    expect(await (await browse('/api/token')).json()).toEqual({ token: 'access-0' })
+  })
+
+  it('answers too many requests with the wait', async () => {
+    await signIn()
+    fake.knobs.tooManyRequests = '9'
+    const answer = await switchTo(OTHER_ORGANIZATION)
+    expect(answer.status).toBe(429)
+    expect(answer.headers.get('retry-after')).toBe('9')
+  })
+
+  it('keeps the Organization of the latest answer when the token is renewed', async () => {
+    fake.knobs.expiresIn = 30
+    await signIn()
+    fake.knobs.activeOrganization = OTHER_ORGANIZATION
+    await browse('/api/token')
+    expect((await session()).activeOrganization).toBe(OTHER_ORGANIZATION)
+  })
+
+  it('ends the session and revokes the refresh token when the app is no longer admitted', async () => {
+    fake.knobs.expiresIn = 30
+    await signIn()
+    fake.knobs.refuseRefresh = true
+    expect(await (await browse('/api/token')).json()).toEqual({ token: null })
+    expect(fake.knobs.revoked).toEqual(['refresh-0'])
+    expect(await session()).toEqual(SIGNED_OUT)
+  })
+
+  it('answers a sign-in the Organization refuses with 403 and the refusal', async () => {
+    const response = await signIn(q => new URLSearchParams({
+      state: q.get('state')!, iss: q.get('iss')!, error: 'organization_not_admitted', refusal: 'not_installed',
+    }))
+    expect(response.status).toBe(403)
+    expect(((await response.json()) as { data: unknown }).data).toEqual({
+      code: 'oauth', oauthError: 'organization_not_admitted', refusal: 'not_installed',
+    })
+  })
+
+  it('opens a session sealed before the Organization existed', async () => {
+    expect(await (await browse('/test/old-session')).text()).toBe('sealed')
+    expect(await session()).toEqual({ user: { sub: SUBJECT }, activeOrganization: null, actAs: null })
+    expect(await (await browse('/api/session')).json()).toEqual({ session: { user: { sub: SUBJECT }, activeOrganization: null, actAs: null } })
+  })
+})
+
+describe('Log in as', () => {
+  beforeEach(async () => {
+    await restart({ actAsEndpoint: fake.actAsEndpoint })
+  })
+
+  it('answers 404 when the act-as endpoint is not configured', async () => {
+    await restart()
+    expect((await browse(`/auth/act-as?session=${SESSION}`)).status).toBe(404)
+  })
+
+  it.each(['', 'not-a-uuid', `${SESSION}0`])('refuses the session %j', async (value) => {
+    const response = await browse(`/auth/act-as?session=${value}`)
+    expect(response.status).toBe(400)
+    expect(jar.has('moonitoring-session-signin')).toBe(false)
+  })
+
+  it('sends the browser to the Console, then opens a session as the person, never renewed', async () => {
+    const start = await browse(`/auth/act-as?session=${SESSION}`)
+    const location = new URL(start.headers.get('location')!)
+    expect(`${location.origin}${location.pathname}`).toBe(fake.actAsEndpoint)
+    expect(location.searchParams.get('session')).toBe(SESSION)
+    expect(location.searchParams.has('scope')).toBe(false)
+    const callback = await browse(`/auth/callback?${fake.authorizeActAs(location.toString())}`)
+    expect(callback.status).toBe(302)
+    expect(callback.headers.get('location')).toBe('/')
+    const answer = await session() as { user: unknown, activeOrganization: string, actAs: { actor: string, endsAt: number } }
+    expect(answer).toMatchObject({ user: { sub: SUBJECT }, activeOrganization: ORGANIZATION, actAs: { actor: STAFF } })
+    expect(answer.actAs.endsAt).toBeGreaterThan(Date.now() / 1000)
+    expect(Object.keys(answer.actAs)).toEqual(['actor', 'endsAt'])
+    const token = ((await (await browse('/api/token')).json()) as { token: string }).token
+    expect(token.split('.')).toHaveLength(3)
+    expect(fake.knobs.refreshCounter).toBe(0)
+  })
+
+  it('keeps the Organization of a Log in as session', async () => {
+    await actAs()
+    expect((await switchTo(OTHER_ORGANIZATION)).status).toBe(409)
+  })
+
+  it('ends the session at its end', async () => {
+    fake.knobs.actAsSeconds = -5
+    expect((await actAs()).status).toBe(302)
+    expect(await (await browse('/api/token')).json()).toEqual({ token: null })
+    expect(await session()).toEqual(SIGNED_OUT)
+  })
+
+  it('signs out by revoking the access token', async () => {
+    await actAs()
+    const token = ((await (await browse('/api/token')).json()) as { token: string }).token
+    expect((await browse('/auth/logout', { method: 'POST', headers: SAME_SITE })).status).toBe(204)
+    expect(fake.knobs.revoked).toEqual([token])
+    expect(fake.knobs.revocationHints).toEqual(['access_token'])
+  })
+
+  it.each<[ActAsMode, string]>([
+    ['no_act_as', 'act_as_missing'],
+    ['wrong_sid', 'act_as_invalid_token'],
+    ['no_act', 'act_as_invalid_token'],
+    ['wrong_client', 'act_as_invalid_token'],
+    ['expired', 'act_as_invalid_token'],
+    ['other_key', 'act_as_invalid_token'],
+    ['wrong_aud', 'act_as_invalid_token'],
+    ['wrong_org', 'act_as_invalid_token'],
+    ['wrong_iss', 'act_as_invalid_token'],
+  ])('refuses an answer: %s', async (mode, code) => {
+    fake.knobs.actAs = mode
+    const response = await actAs()
+    expect(response.status).toBe(400)
+    expect(await errorCode(response)).toBe(code)
+    expect(await session()).toEqual(SIGNED_OUT)
+  })
+
+  it('revokes the refresh token of the person\'s session it replaces', async () => {
+    fake.knobs.expiresIn = 30
+    await signIn()
+    await browse('/api/token')
+    await actAs()
+    expect(fake.knobs.revoked).toEqual(['refresh-1'])
+    expect(fake.knobs.revocationHints).toEqual(['refresh_token'])
+    expect((await session()).actAs).toMatchObject({ actor: STAFF })
+    // Nothing of the person's session is left: sign-out revokes the Log in as access token alone.
+    await browse('/auth/logout', { method: 'POST', headers: SAME_SITE })
+    expect(fake.knobs.revocationHints).toEqual(['refresh_token', 'access_token'])
+  })
+
+  it('revokes the access token of the Log in as session a sign-in replaces', async () => {
+    await actAs()
+    const token = ((await (await browse('/api/token')).json()) as { token: string }).token
+    await actAs()
+    expect((await signIn()).status).toBe(302)
+    expect(fake.knobs.revoked).toEqual([token, expect.any(String)])
+    expect(fake.knobs.revoked[1]).not.toBe(token)
+    expect(fake.knobs.revocationHints).toEqual(['access_token', 'access_token'])
+    expect((await session()).actAs).toBeNull()
+  })
+
+  it('refuses a Log in as answer to a person\'s sign-in', async () => {
+    fake.knobs.actAsOnPersonCode = true
+    const response = await signIn()
+    expect(response.status).toBe(400)
+    expect(await errorCode(response)).toBe('act_as_unexpected')
+  })
+})
+
+describe('the issuer behind a gate', () => {
+  it('asks the header source before every call: discovery, keys, token and userinfo', async () => {
+    let counter = 0
+    await restart({ headers: () => ({ 'x-gate': `gate-${++counter}` }) })
+    await signIn()
+    await handlers.auth.userinfo('access-0')
+    const seen = fake.knobs.gateSeen
+    for (const path of ['/.well-known/openid-configuration', '/jwks', '/token', '/userinfo']) {
+      expect(seen.some(call => call.path === path && call.value?.startsWith('gate-'))).toBe(true)
+    }
+    expect(new Set(seen.map(call => call.value)).size).toBe(seen.length)
+  })
+
+  it.each(headerNames.refused)('refuses the fixed header %s', (name) => {
+    expect(() => createAuthHandlers({
+      clientId: CLIENT_ID, issuer: fake.issuer, redirectUri: 'http://127.0.0.1/auth/callback', sessionPassword: PASSWORD, headers: { [name]: 'v' },
+    })).toThrow(expect.objectContaining({ code: 'configuration', message: expect.stringContaining('Proxy-Authorization') }))
+  })
+
+  it.each(headerNames.refused)('refuses the header %s through configureMoonitoringAuth, fixed or from a source, sending nothing', async (name) => {
+    for (const headers of [combineHeaders({ [name]: 'v' }, () => ({})), combineHeaders({}, () => ({ [name]: 'v' }))]) {
+      await restart({ headers })
+      await expect(handlers.auth.metadata()).rejects.toMatchObject({ code: 'configuration' })
+    }
+    expect(fake.knobs.gateSeen).toEqual([])
+  })
+
+  it.each(headerNames.accepted)('sends the header %s, fixed or from a source', async (name) => {
+    await restart({ headers: { [name]: 'fixed' } })
+    await handlers.auth.metadata()
+    await restart({ headers: combineHeaders({}, () => ({ [name]: 'source' })) })
+    await handlers.auth.metadata()
+    expect(fake.knobs.gateSeen).toHaveLength(2)
+  })
+
+  it('lets a source header replace a fixed one of the same name', async () => {
+    await restart({ headers: combineHeaders({ 'x-gate': 'fixed' }, () => ({ 'X-Gate': 'source' })) })
+    await signIn()
+    expect(fake.knobs.gateSeen.length).toBeGreaterThan(2)
+    expect(fake.knobs.gateSeen.every(call => call.value === 'source')).toBe(true)
+  })
+
+  it('refuses given metadata that does not announce the iss of the callback', async () => {
+    const issuer = fake.issuer
+    await restart({ metadata: { issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token` } })
+    await expect(handlers.auth.metadata()).rejects.toMatchObject({ code: 'discovery' })
+  })
+
+  it('takes the issuer\'s metadata from the configuration, without a discovery call', async () => {
+    const issuer = fake.issuer
+    await restart({
+      metadata: {
+        issuer,
+        authorization_endpoint: `${issuer}/authorize`,
+        token_endpoint: `${issuer}/token`,
+        revocation_endpoint: `${issuer}/revoke`,
+        userinfo_endpoint: `${issuer}/userinfo`,
+        jwks_uri: `${issuer}/jwks`,
+        code_challenge_methods_supported: ['S256'],
+        id_token_signing_alg_values_supported: ['ES256'],
+        authorization_response_iss_parameter_supported: true,
+      },
+    })
+    expect((await signIn()).status).toBe(302)
+    expect(fake.knobs.gateSeen.some(call => call.path.startsWith('/.well-known/'))).toBe(false)
+  })
+
+  it('refuses metadata that names another issuer', async () => {
+    await restart({ metadata: { issuer: 'https://evil.example', authorization_endpoint: 'https://evil.example/a', token_endpoint: 'https://evil.example/t' } })
+    await expect(handlers.auth.metadata()).rejects.toMatchObject({ code: 'discovery' })
   })
 })

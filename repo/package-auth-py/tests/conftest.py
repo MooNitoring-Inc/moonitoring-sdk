@@ -1,5 +1,5 @@
 """A fake issuer behind ``httpx.MockTransport``, with knobs that make it misbehave in the ways the client must refuse.
-It signs with the synthetic key of ``testdata/``."""
+It signs with the synthetic key of ``testdata/``, and plays the Console's ``/act-as/authorize`` page too."""
 
 from __future__ import annotations
 
@@ -28,6 +28,12 @@ CLIENT_ID = "test-app"
 CLIENT_SECRET = "test-secret"
 SUBJECT = "person-1"
 REDIRECT = "https://app.example/auth/callback"
+ORGANIZATION = "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"
+OTHER_ORGANIZATION = "0b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e"
+CONSOLE = "https://console.example/act-as/authorize"
+SESSION = "3a2b1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d"
+STAFF = "staff-1"
+ACT_AS_LIFETIME = 600
 
 
 @dataclasses.dataclass
@@ -42,7 +48,22 @@ class Fake:
     basic_auth_seen: bool = False
     gate_header: str | None = None
     revoked: list[str] = dataclasses.field(default_factory=list)
-    codes: dict[str, tuple[str, str | None, str]] = dataclasses.field(default_factory=dict)
+    hints: list[str] = dataclasses.field(default_factory=list)
+    codes: dict[str, tuple[str, str | None, str, str | None]] = dataclasses.field(default_factory=dict)
+    # The Organizations, and the knobs of the typed refusals.
+    organization: str = ORGANIZATION
+    refuse_switch: bool = False
+    retry_after: str | None = None
+    canned: tuple[int, dict[str, str], bytes] | None = None
+    # What reached the issuer: the endpoint and the ``x-gate`` header of every call.
+    gates: list[tuple[str, str | None]] = dataclasses.field(default_factory=list)
+    token_calls: int = 0
+    # Log in as: how the session's token or answer is spoiled, and a person's answer with ``act_as``.
+    act_as_token: str = "good"
+    person_act_as: bool = False
+    # The token endpoint answers with a redirect to a page that would give tokens.
+    redirect_token: bool = False
+    followed: bool = False
 
     def config(self, **overrides: Any) -> ClientConfig:
         return ClientConfig(CLIENT_ID, issuer=Issuer(ISSUER), redirect_uri=REDIRECT, **overrides)
@@ -59,13 +80,29 @@ class Fake:
         assert query["response_type"] == "code"
         assert query["code_challenge_method"] == "S256"
         code = f"code-{len(self.codes)}"
-        self.codes[code] = (query["code_challenge"], query.get("nonce"), query["redirect_uri"])
+        self.codes[code] = (query["code_challenge"], query.get("nonce"), query["redirect_uri"], None)
         return urlencode({"code": code, "state": query["state"], "iss": ISSUER})
+
+    def authorize_act_as(self, url: str) -> str:
+        """What the Console's page does: a code bound to the session, and a redirect without ``iss``."""
+        assert url.startswith(f"{CONSOLE}?")
+        query = {key: values[0] for key, values in parse_qs(urlsplit(url).query).items()}
+        expected = {"response_type", "client_id", "redirect_uri", "code_challenge", "code_challenge_method", "state"}
+        assert set(query) == {*expected, "session"}
+        assert query["response_type"] == "code" and query["code_challenge_method"] == "S256"
+        code = f"act-as-code-{len(self.codes)}"
+        self.codes[code] = (query["code_challenge"], None, query["redirect_uri"], query["session"])
+        return urlencode({"code": code, "state": query["state"]})
 
     # The endpoints.
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if path in {"/.well-known/openid-configuration", "/jwks", "/token", "/userinfo", "/revoke"}:
+            self.gates.append((path, request.headers.get("x-gate")))
+        if path in {"/token", "/revoke"} and self.canned is not None:
+            status, headers, body = self.canned
+            return httpx.Response(status, headers=headers, content=body)
         if path == "/.well-known/openid-configuration":
             self.gate_header = request.headers.get("x-gate")
             return httpx.Response(200, json=self.metadata()) if self.openid_document else httpx.Response(404)
@@ -73,6 +110,11 @@ class Fake:
             return httpx.Response(200, json=self.metadata())
         if path == "/jwks":
             return httpx.Response(200, json={"keys": [ISSUER_JWK]})
+        if path == "/token" and self.redirect_token:
+            return httpx.Response(302, headers={"location": f"{ISSUER}/elsewhere"})
+        if path == "/elsewhere":
+            self.followed = True
+            return httpx.Response(200, json={"access_token": "stolen", "token_type": "Bearer"})
         if path == "/token":
             return self.token(request)
         if path == "/userinfo":
@@ -84,6 +126,7 @@ class Fake:
             if not self.client_ok(request, form):
                 return error("invalid_client")
             self.revoked.append(form["token"])
+            self.hints.append(form.get("token_type_hint", ""))
             return httpx.Response(200)
         return httpx.Response(404)
 
@@ -111,6 +154,9 @@ class Fake:
         return not self.require_secret or form.get("client_secret") == CLIENT_SECRET
 
     def token(self, request: httpx.Request) -> httpx.Response:
+        self.token_calls += 1
+        if self.retry_after is not None:
+            return httpx.Response(429, headers={"retry-after": self.retry_after})
         form = dict(parse_qsl(request.content.decode()))
         if not self.client_ok(request, form):
             return error("invalid_client")
@@ -119,14 +165,28 @@ class Fake:
             issued = self.codes.pop(form.get("code", ""), None)
             if issued is None:
                 return error("invalid_grant")
-            challenge, nonce, redirect = issued
+            challenge, nonce, redirect, session = issued
             digest = hashlib.sha256(form.get("code_verifier", "").encode()).digest()
             computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
             if computed != challenge or form.get("redirect_uri") != redirect:
                 return error("invalid_grant")
+            if session is not None:
+                return self.act_as_answer(session)
         elif form.get("grant_type") == "refresh_token":
             if form.get("refresh_token") != f"refresh-{self.refresh_counter}":
                 return error("invalid_grant")
+            switch = form.get("organization_id")
+            if switch is not None and self.refuse_switch:
+                return httpx.Response(
+                    403,
+                    json={
+                        "error": "organization_not_admitted",
+                        "error_description": "the app may not work in this Organization",
+                        "refusal": "blocked",
+                        "reason": "Only insurance brokers",
+                    },
+                )
+            self.organization = switch or self.organization
             self.refresh_counter += 1
         else:
             return error("unsupported_grant_type")
@@ -136,11 +196,60 @@ class Fake:
             "expires_in": 900,
             "refresh_token": f"refresh-{self.refresh_counter}",
             "scope": "openid profile email",
+            "active_organization": self.organization,
         }
         id_token = self.make_id_token(nonce)
         if id_token is not None:
             answer["id_token"] = id_token
+        if self.person_act_as:
+            answer["act_as"] = {"session": SESSION, "ends_at": "2026-12-16T18:00:00Z"}
         return httpx.Response(200, json=answer)
+
+    def act_as_answer(self, session: str) -> httpx.Response:
+        """The answer for a Log in as code: the session's access token and ``act_as``; no refresh, no ID token."""
+        mode = self.act_as_token
+        answer: dict[str, Any] = {
+            "access_token": self.make_act_as_token(session),
+            "token_type": "Bearer",
+            "expires_in": 900,
+            "active_organization": self.organization,
+            "act_as": {"session": OTHER_ORGANIZATION if mode == "other_session" else session, "ends_at": "later"},
+        }
+        if mode == "no_act_as":
+            del answer["act_as"]
+        return httpx.Response(200, json=answer)
+
+    def make_act_as_token(self, session: str) -> str:
+        mode, now = self.act_as_token, int(time.time())
+        claims: dict[str, Any] = {
+            "iss": ISSUER,
+            "sub": SUBJECT,
+            "aud": "organization",
+            "org": self.organization,
+            "exp": now + ACT_AS_LIFETIME,
+            "iat": now,
+            "jti": "act-as-token-1",
+            "auth_time": now,
+            "client_id": CLIENT_ID,
+            "act": {"sub": STAFF},
+            "sid": session,
+        }
+        changes: dict[str, Any] = {
+            "wrong_sid": {"sid": OTHER_ORGANIZATION},
+            "wrong_client": {"client_id": "another-app"},
+            "expired": {"exp": now - 3600},
+            "no_actor": {"act": {"sub": ""}},
+            "wrong_issuer": {"iss": "https://evil.example"},
+            "wrong_aud": {"aud": "another-app"},
+            "two_audiences": {"aud": ["organization", "another-app"]},
+            "audience_list": {"aud": ["organization"]},
+            "wrong_org": {"org": OTHER_ORGANIZATION},
+        }
+        claims.update(changes.get(mode, {}))
+        if mode == "no_act":
+            del claims["act"]
+        key = OTHER_KEY if mode == "other_key" else ISSUER_KEY
+        return jwt.encode(claims, key, algorithm="ES256", headers={"kid": "issuer-key"})
 
     def make_id_token(self, nonce: str | None) -> str | None:
         mode, now = self.id_token, int(time.time())

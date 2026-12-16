@@ -32,7 +32,7 @@ it('runs in workerd without nodejs_compat', async () => {
     const response = await worker.dispatchFetch('https://worker.example/')
     const outcomes = await response.json() as Array<{ name: string, ok: boolean, detail?: string }>
     expect(outcomes.filter(outcome => !outcome.ok)).toEqual([])
-    expect(outcomes.length).toBeGreaterThanOrEqual(11)
+    expect(outcomes.length).toBeGreaterThanOrEqual(15)
   }
   finally {
     await worker.dispose()

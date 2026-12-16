@@ -107,7 +107,7 @@ async fn a_refresh_rotates_the_refresh_token() {
         "a new ID token is verified"
     );
     let reused = client.refresh(tokens.refresh_token().unwrap()).await;
-    assert!(matches!(reused, Err(Error::OAuth { ref error, .. }) if error == "invalid_grant"));
+    assert!(matches!(reused, Err(Error::OAuth(ref error)) if error.error() == "invalid_grant"));
 }
 
 #[tokio::test]

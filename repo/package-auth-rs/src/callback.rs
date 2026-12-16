@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use url::Url;
 
 use crate::http::{is_error_code, printable};
-use crate::{CallbackError, Error, PendingAuthorization, ProviderMetadata, Secret};
+use crate::{CallbackError, Error, OAuthError, PendingAuthorization, ProviderMetadata, Secret};
 
 /// The parameters of the redirect: a `code` or an `error`, the `state`, and the `iss` of RFC 9207.
 #[derive(Clone)]
@@ -55,7 +55,8 @@ impl std::fmt::Debug for CallbackParams {
 /// Checks the answer against the pending sign-in and returns its code:
 ///
 /// 1. the `state` is the one sent, compared in constant time;
-/// 2. the `iss`, when present, is the issuer, and it must be present when the issuer announces it (RFC 9207);
+/// 2. the `iss`, when present, is the issuer, and it must be present when the issuer announces it (RFC 9207),
+///    except in the answer of a Log in as sign-in, which the Console gives without one;
 /// 3. an `error` ends the sign-in, `access_denied` as [`Error::AccessDenied`];
 /// 4. a `code` is present.
 pub(crate) fn check(
@@ -69,7 +70,9 @@ pub(crate) fn check(
     }
     match params.iss.as_deref() {
         Some(iss) if iss != metadata.issuer() => return Err(CallbackError::IssuerMismatch.into()),
-        None if metadata.authorization_response_iss_parameter_supported() => {
+        None if metadata.authorization_response_iss_parameter_supported()
+            && pending.act_as_session().is_none() =>
+        {
             return Err(CallbackError::MissingIssuer.into());
         }
         _ => {}
@@ -77,14 +80,18 @@ pub(crate) fn check(
     if let Some(error) = &params.error {
         return Err(match error.as_str() {
             "access_denied" => Error::AccessDenied,
-            code => Error::OAuth {
+            code => Error::OAuth(Box::new(OAuthError {
                 error: if is_error_code(code) {
                     code.to_string()
                 } else {
                     "invalid_error_code".into()
                 },
                 description: params.error_description.as_deref().map(printable),
-            },
+                refusal: None,
+                reason: None,
+                organization: None,
+                status: None,
+            })),
         });
     }
     match &params.code {
@@ -164,6 +171,27 @@ mod tests {
     }
 
     #[test]
+    fn the_console_answers_a_log_in_as_sign_in_without_an_issuer_but_never_with_another() {
+        let pending = pending().for_act_as("1b4e28ba-2fa1-41d2-883f-0016d3cca427");
+        let check_act_as = |query: &str| {
+            check(
+                &pending,
+                &CallbackParams::from_query(query).unwrap(),
+                &metadata(true),
+            )
+        };
+        assert!(check_act_as("code=c1&state=the-state").is_ok());
+        assert!(matches!(
+            check_act_as("code=c1&state=the-state&iss=https%3A%2F%2Fevil.example"),
+            Err(Error::Callback(CallbackError::IssuerMismatch))
+        ));
+        assert!(matches!(
+            check_act_as("code=c1&state=another"),
+            Err(Error::Callback(CallbackError::StateMismatch))
+        ));
+    }
+
+    #[test]
     fn errors_end_the_sign_in() {
         assert!(matches!(
             check_query("error=access_denied&state=the-state", false),
@@ -171,7 +199,7 @@ mod tests {
         ));
         assert!(matches!(
             check_query("error=server_error&state=the-state", false),
-            Err(Error::OAuth { ref error, .. }) if error == "server_error"
+            Err(Error::OAuth(ref error)) if error.error() == "server_error" && error.status().is_none()
         ));
         assert!(matches!(
             check_query("state=the-state", false),

@@ -1,6 +1,7 @@
 import {
   createMoonitoringClient,
   type Fetch,
+  type HeaderSource,
   type MoonitoringEnvironment,
   type PendingAuthorization,
   type ProviderMetadata,
@@ -21,8 +22,15 @@ export interface AuthConfig {
   environment?: MoonitoringEnvironment
   /** Another issuer, such as a test server of your own. */
   issuer?: string
-  /** Headers sent with every call to the issuer, such as the one that passes the proxy in front of stage. */
-  headers?: Record<string, string>
+  /**
+   * Headers sent with every call to the issuer, such as the one that passes the gate in front of stage; or a
+   * `HeaderSource`, asked before each call.
+   */
+  headers?: Record<string, string> | HeaderSource
+  /** The issuer's metadata, given instead of discovered; an empty object means none. */
+  metadata?: Record<string, unknown>
+  /** The Console's `/act-as/authorize` address, for Log in as; empty means Log in as is off. */
+  actAsEndpoint?: string
   /** Seconds the clocks may disagree on the ID token's times (default 60). */
   clockSkew?: number
 }
@@ -30,15 +38,17 @@ export interface AuthConfig {
 /** A client of one issuer: discovery once, then sign-ins, refreshes, revocations and userinfo. */
 export interface MoonitoringAuth {
   metadata(): Promise<ProviderMetadata>
-  authorizationRequest(options?: { prompt?: string, loginHint?: string, params?: Record<string, string> }): Promise<{ url: string, pending: PendingAuthorization }>
+  authorizationRequest(options?: { prompt?: string, loginHint?: string, params?: Record<string, string>, actAs?: string }): Promise<{ url: string, pending: PendingAuthorization }>
   finishSignIn(pending: PendingAuthorization, query: URLSearchParams): Promise<Tokens>
   refresh(refreshToken: string): Promise<Tokens>
+  switchOrganization(refreshToken: string, organizationId: string, subject?: string): Promise<Tokens>
   revoke(token: string, hint?: 'refresh_token' | 'access_token'): Promise<void>
   userinfo(accessToken: string, subject?: string): Promise<Record<string, unknown>>
 }
 
 /** The module's client: the core of `@moonitoring/auth`, under the names the handlers use. */
 export function createMoonitoringAuth(config: AuthConfig, fetcher?: Fetch): MoonitoringAuth {
+  const metadata = config.metadata && Object.keys(config.metadata).length > 0 ? config.metadata : undefined
   const client = createMoonitoringClient({
     clientId: config.clientId,
     clientSecret: config.clientSecret || undefined,
@@ -47,6 +57,8 @@ export function createMoonitoringAuth(config: AuthConfig, fetcher?: Fetch): Moon
     environment: config.environment,
     issuer: config.issuer || undefined,
     headers: config.headers,
+    metadata,
+    actAsEndpoint: config.actAsEndpoint || undefined,
     clockTolerance: config.clockSkew,
     fetch: fetcher,
   })
@@ -55,7 +67,25 @@ export function createMoonitoringAuth(config: AuthConfig, fetcher?: Fetch): Moon
     authorizationRequest: options => client.createAuthorizationRequest(options),
     finishSignIn: (pending, query) => client.handleCallback(pending, query),
     refresh: refreshToken => client.refresh(refreshToken),
+    switchOrganization: (refreshToken, organizationId, subject) =>
+      client.switchOrganization(refreshToken, organizationId, { expectedSubject: subject }),
     revoke: (token, hint) => client.revoke(token, hint),
     userinfo: (accessToken, subject) => client.userinfo(accessToken, subject),
+  }
+}
+
+/**
+ * The static headers of the runtime config with the app's own (from `configureMoonitoringAuth`): the app's win on the
+ * same name, and a header source among them is asked for each call. The core refuses, in both, a header it sets
+ * itself (`Authorization`, `Host`, `Content-Length`, `Content-Type`): fixed ones when the client is made, the ones of
+ * a source on each call, before anything is sent.
+ */
+export function combineHeaders(fixed: Record<string, string> = {}, extra?: Record<string, string> | HeaderSource): Record<string, string> | HeaderSource {
+  if (!extra) return fixed
+  if (typeof extra !== 'function') return { ...fixed, ...extra }
+  return async () => {
+    const combined = new Headers(fixed)
+    for (const [name, value] of Object.entries(await extra())) combined.set(name, value)
+    return Object.fromEntries(combined.entries())
   }
 }

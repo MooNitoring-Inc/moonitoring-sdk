@@ -139,7 +139,7 @@ async fn a_wrong_verifier_is_refused_by_the_token_endpoint() {
         pending.redirect_uri(),
     );
     let result = client.finish_sign_in(&forged, &callback).await;
-    assert!(matches!(result, Err(Error::OAuth { ref error, .. }) if error == "invalid_grant"));
+    assert!(matches!(result, Err(Error::OAuth(ref error)) if error.error() == "invalid_grant"));
 }
 
 #[tokio::test]

@@ -14,9 +14,9 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .authorization import PendingAuthorization
-from .errors import ConfigurationError, IdTokenError, IdTokenReason
+from .errors import ActAsError, ActAsReason, ConfigurationError, IdTokenError, IdTokenReason
 from .secret import Secret
-from .tokens import Tokens
+from .tokens import ActAs, Tokens
 
 _NONCE_BYTES = 12
 _MAX_SEALED = 3800
@@ -43,7 +43,10 @@ def safe_return_to(candidate: str | None) -> str:
 
 @dataclasses.dataclass(frozen=True, repr=False)
 class WebSession:
-    """A signed-in person's session on a web app's server. Immutable; never shown by ``repr``."""
+    """A signed-in person's session on a web app's server. Immutable; never shown by ``repr``.
+
+    ``active_organization`` is the Organization it works in. ``act_as`` is set for a Log in as session: a staff member
+    acting as ``subject`` until ``act_as.ends_at``, with no refresh token, never renewed."""
 
     access_token: Secret
     refresh_token: Secret | None
@@ -51,19 +54,37 @@ class WebSession:
     subject: str
     name: str | None
     email: str | None
+    active_organization: str | None = None
+    act_as: ActAs | None = None
 
     @classmethod
     def from_sign_in(cls, tokens: Tokens) -> WebSession:
-        """The session of a finished sign-in, whose tokens carry a verified ID token."""
+        """The session of a finished sign-in: a person's, whose tokens carry a verified ID token, or a Log in as
+        session, whose tokens carry a verified ``act_as``."""
+        act_as = tokens.act_as
+        if act_as is not None:
+            expires_at = act_as.ends_at if tokens.expires_at is None else min(tokens.expires_at, act_as.ends_at)
+            return cls(
+                tokens.access_token, None, expires_at, act_as.subject, None, None, tokens.active_organization, act_as
+            )
         claims = tokens.id_token_claims
         if claims is None:
             raise IdTokenError(IdTokenReason.MISSING)
         return cls(
-            tokens.access_token, tokens.refresh_token, tokens.expires_at, claims.subject, claims.name, claims.email
+            tokens.access_token,
+            tokens.refresh_token,
+            tokens.expires_at,
+            claims.subject,
+            claims.name,
+            claims.email,
+            tokens.active_organization,
         )
 
     def refreshed(self, tokens: Tokens) -> WebSession:
-        """The same person with the tokens of a refresh; refused when its ID token names another person."""
+        """The same person with the tokens of a refresh or an Organization switch; refused when its ID token names
+        another person, and for a Log in as session, which is never renewed."""
+        if self.act_as is not None:
+            raise ActAsError(ActAsReason.ENDED)
         if tokens.id_token_claims is not None and tokens.id_token_claims.subject != self.subject:
             raise IdTokenError(IdTokenReason.SUBJECT_MISMATCH)
         return dataclasses.replace(
@@ -71,13 +92,30 @@ class WebSession:
             access_token=tokens.access_token,
             refresh_token=tokens.refresh_token or self.refresh_token,
             expires_at=tokens.expires_at,
+            active_organization=tokens.active_organization,
         )
 
     def needs_refresh(self, margin: float = 60.0) -> bool:
         return self.expires_at is not None and time.time() + margin >= self.expires_at
 
+    def has_ended(self) -> bool:
+        """Whether this is a Log in as session at or after its end. A person's session never ends: it is renewed."""
+        return self.act_as is not None and time.time() >= self.act_as.ends_at
+
+    def revocation(self) -> tuple[Secret, str] | None:
+        """The token to revoke at sign-out and its hint: the refresh token, or the access token of a Log in as
+        session, which ends it."""
+        if self.act_as is not None:
+            return self.access_token, "access_token"
+        if self.refresh_token is not None:
+            return self.refresh_token, "refresh_token"
+        return None
+
     def __repr__(self) -> str:
-        return f"WebSession(expires_at={self.expires_at!r})"
+        return (
+            f"WebSession(expires_at={self.expires_at!r}, active_organization={self.active_organization!r}, "
+            f"act_as={self.act_as is not None})"
+        )
 
 
 class CookieSealer:
@@ -99,6 +137,7 @@ class CookieSealer:
                 "nonce": pending.nonce.expose() if pending.nonce else None,
                 "verifier": pending.verifier.expose(),
                 "redirect_uri": pending.redirect_uri,
+                "act_as_session": pending.act_as_session,
                 "return_to": safe_return_to(return_to),
                 "started_at": int(time.time()),
             },
@@ -114,12 +153,15 @@ class CookieSealer:
             age = time.time() - int(opened["started_at"])
             if not 0 <= age < _SIGN_IN_LIFETIME:
                 return None
-            nonce = opened.get("nonce")
+            nonce, session = opened.get("nonce"), opened.get("act_as_session")
+            if session is not None and not isinstance(session, str):
+                return None
             pending = PendingAuthorization(
                 Secret(opened["state"]),
                 Secret(nonce) if nonce else None,
                 Secret(opened["verifier"]),
                 opened["redirect_uri"],
+                session,
             )
             return pending, safe_return_to(opened["return_to"])
         except (KeyError, TypeError, ValueError):
@@ -134,6 +176,8 @@ class CookieSealer:
                 "subject": session.subject,
                 "name": session.name,
                 "email": session.email,
+                "active_organization": session.active_organization,
+                "act_as": _act_as_member(session.act_as),
             },
             _SESSION,
         )
@@ -143,7 +187,9 @@ class CookieSealer:
         if opened is None:
             return None
         try:
-            refresh = opened.get("refresh_token")
+            refresh, organization = opened.get("refresh_token"), opened.get("active_organization")
+            if organization is not None and not isinstance(organization, str):
+                return None
             return WebSession(
                 Secret(opened["access_token"]),
                 Secret(refresh) if refresh else None,
@@ -151,8 +197,10 @@ class CookieSealer:
                 opened["subject"],
                 opened.get("name"),
                 opened.get("email"),
+                organization,
+                _act_as_of(opened.get("act_as"), opened["subject"]),
             )
-        except (KeyError, TypeError):
+        except (KeyError, TypeError, ValueError):
             return None
 
     def _seal(self, value: dict[str, Any], purpose: bytes) -> str:
@@ -175,3 +223,19 @@ class CookieSealer:
         except (InvalidTag, ValueError):
             return None
         return opened if isinstance(opened, dict) else None
+
+
+def _act_as_member(act_as: ActAs | None) -> dict[str, Any] | None:
+    if act_as is None:
+        return None
+    return {"session": act_as.session, "actor": act_as.actor, "ends_at": act_as.ends_at}
+
+
+def _act_as_of(member: Any, subject: str) -> ActAs | None:
+    """The Log in as marker of a sealed session; absent in a session sealed before it existed."""
+    if member is None:
+        return None
+    session, actor, ends_at = member["session"], member["actor"], member["ends_at"]
+    if not isinstance(session, str) or not isinstance(actor, str) or type(ends_at) is not int:
+        raise ValueError("the Log in as marker is malformed")
+    return ActAs(session=session, subject=subject, actor=actor, ends_at=ends_at)

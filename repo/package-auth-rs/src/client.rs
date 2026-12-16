@@ -2,15 +2,19 @@
 
 use std::time::SystemTime;
 
+use url::Url;
+
+use crate::act_as::{self, is_uuid};
 use crate::authorization::{self, chosen_redirect, chosen_scopes};
-use crate::http::{self, Auth};
+use crate::discovery::safe_endpoint;
+use crate::http::{self, Auth, Http};
 use crate::id_token::{self, Expected};
 use crate::jwks::JwksCache;
 use crate::tokens::TokenResponse;
 use crate::{
-    AuthorizationOptions, AuthorizationRequest, CallbackParams, ClientConfig, Error, IdTokenClaims,
-    IdTokenError, Issuer, PendingAuthorization, ProviderMetadata, Secret, Tokens, UserInfo,
-    callback,
+    ActAsError, AuthorizationOptions, AuthorizationRequest, CallbackParams, ClientConfig, Error,
+    IdTokenClaims, IdTokenError, Issuer, PendingAuthorization, ProviderMetadata, Secret, Tokens,
+    UserInfo, callback,
 };
 
 /// Which kind of token is revoked (RFC 7009, section 2.1).
@@ -37,7 +41,8 @@ impl TokenTypeHint {
 pub struct Client {
     config: ClientConfig,
     metadata: ProviderMetadata,
-    http: reqwest::Client,
+    act_as_endpoint: Option<Url>,
+    http: Http,
     keys: JwksCache,
 }
 
@@ -53,12 +58,58 @@ impl std::fmt::Debug for Client {
 impl Client {
     /// Reads the issuer's metadata and builds the client. The document must name the configured issuer exactly.
     pub async fn discover(config: ClientConfig) -> Result<Self, Error> {
-        let http = http::build(config.http_timeout(), config.extra_headers())?;
+        let http = Self::http_of(&config)?;
         let metadata = crate::discovery::discover(&http, config.issuer_of()).await?;
+        Self::built(config, metadata, http)
+    }
+
+    /// Builds the client with metadata the application keeps itself instead of discovering it
+    /// ([`ProviderMetadata::from_json`]), for a server that reaches the issuer's endpoints at an address of its own
+    /// while the tokens keep the issuer's name. The document is checked as a discovered one: it names the configured
+    /// issuer exactly, and only `https` endpoints, and must announce `iss` in its answers
+    /// (`authorization_response_iss_parameter_supported`). Nothing is fetched now.
+    pub fn with_metadata(config: ClientConfig, metadata: ProviderMetadata) -> Result<Self, Error> {
+        // The callback's `iss` is what ties an answer to this issuer (RFC 9207): metadata the application wrote
+        // must announce it, so that an answer without one is refused.
+        if !metadata.authorization_response_iss_parameter_supported() {
+            return Err(Error::Discovery(
+                "the given metadata must announce authorization_response_iss_parameter_supported"
+                    .into(),
+            ));
+        }
+        let http = Self::http_of(&config)?;
+        let metadata = metadata.check(config.issuer_of())?;
+        Self::built(config, metadata, http)
+    }
+
+    fn http_of(config: &ClientConfig) -> Result<Http, Error> {
+        Http::build(
+            config.http_timeout(),
+            config.extra_headers(),
+            config.source().cloned(),
+        )
+    }
+
+    fn built(config: ClientConfig, metadata: ProviderMetadata, http: Http) -> Result<Self, Error> {
+        let act_as_endpoint = match config.act_as_address() {
+            None => None,
+            Some(address) => {
+                let url = Url::parse(address).map_err(|_| {
+                    Error::Configuration("the act-as endpoint is not an absolute URL".into())
+                })?;
+                if !safe_endpoint(config.issuer_of(), &url) || !url.username().is_empty() {
+                    return Err(Error::Configuration(
+                        "the act-as endpoint must use https (or http on a loopback address)".into(),
+                    ));
+                }
+                Some(url)
+            }
+        };
         let keys = JwksCache::new(metadata.jwks_uri().cloned());
         Ok(Self {
             config,
             metadata,
+            act_as_endpoint,
             http,
             keys,
         })
@@ -80,7 +131,8 @@ impl Client {
     }
 
     /// Starts a sign-in: the address to send the browser to, with PKCE `S256`, a fresh `state` and, when the scopes
-    /// include `openid`, a fresh `nonce`; and what to keep until the browser comes back.
+    /// include `openid`, a fresh `nonce`; and what to keep until the browser comes back. With
+    /// [`AuthorizationOptions::act_as`], the sign-in of a Log in as session, at the act-as endpoint.
     pub fn authorization_request(
         &self,
         options: AuthorizationOptions,
@@ -89,6 +141,7 @@ impl Client {
         let scopes = chosen_scopes(&options, self.config.scope_list());
         authorization::build(
             &self.metadata,
+            self.act_as_endpoint.as_ref(),
             self.config.client_id(),
             redirect_uri,
             scopes,
@@ -99,6 +152,10 @@ impl Client {
     /// Finishes a sign-in when the browser comes back: checks the answer (`state` in constant time, `iss` as RFC
     /// 9207 asks, the error the person or the issuer gave), exchanges the code with the PKCE verifier, and verifies
     /// the ID token with the sign-in's `nonce`. An ID token is required when the sign-in sent a `nonce`.
+    ///
+    /// A Log in as sign-in must come back with the token of its session, and any other with a person's own: the
+    /// session's access token is verified (the issuer's signature, this app, this session, the member of staff in
+    /// `act`) and given as [`Tokens::act_as`]. It has no refresh token and, today, no ID token.
     pub async fn finish_sign_in(
         &self,
         pending: &PendingAuthorization,
@@ -112,6 +169,26 @@ impl Client {
             ("code_verifier", pending.verifier().expose()),
         ];
         let tokens = self.token_request(&form).await?;
+        let tokens = match (pending.act_as_session(), tokens.answered_act_as()) {
+            (None, None) => tokens,
+            (None, Some(_)) => return Err(ActAsError::Unexpected.into()),
+            (Some(_), None) => return Err(ActAsError::Missing.into()),
+            (Some(launched), Some(answered)) if launched != answered => {
+                return Err(ActAsError::SessionMismatch.into());
+            }
+            (Some(launched), Some(_)) => {
+                let verified = act_as::verify(
+                    tokens.access_token(),
+                    launched,
+                    tokens.active_organization(),
+                    &self.expected(None),
+                    &self.keys,
+                    &self.http,
+                )
+                .await?;
+                tokens.with_act_as(verified)
+            }
+        };
         match (tokens.id_token().cloned(), pending.nonce()) {
             (Some(id_token), nonce) => {
                 let claims = self.verify(&id_token, nonce).await?;
@@ -126,6 +203,25 @@ impl Client {
     /// carries one. A new ID token, when given, is verified.
     pub async fn refresh(&self, refresh_token: &Secret) -> Result<Tokens, Error> {
         self.refresh_with(refresh_token, &[]).await
+    }
+
+    /// Moves the person's tokens to another of their Organizations: a refresh that names it (`organization_id`). The
+    /// refresh token is rotated, so keep the new one. When the issuer refuses, the old tokens are still good: the
+    /// refusal is an [`Error::OAuth`] whose [`kind`](crate::OAuthError::kind) is
+    /// [`OrganizationNotAdmitted`](crate::OAuthErrorKind::OrganizationNotAdmitted), with its
+    /// [`refusal`](crate::OAuthError::refusal). An id that is not a UUID is refused before anything is sent.
+    pub async fn switch_organization(
+        &self,
+        refresh_token: &Secret,
+        organization_id: &str,
+    ) -> Result<Tokens, Error> {
+        if !is_uuid(organization_id) {
+            return Err(Error::Configuration(
+                "the Organization id is not a UUID".into(),
+            ));
+        }
+        self.refresh_with(refresh_token, &[("organization_id", organization_id)])
+            .await
     }
 
     /// [`Client::refresh`] with other parameters the issuer understands, such as `scope` to ask for less.
@@ -150,6 +246,10 @@ impl Client {
         ];
         form.extend_from_slice(params);
         let tokens = self.token_request(&form).await?;
+        if tokens.answered_act_as().is_some() {
+            // A renewal is a person's: a Log in as session has no refresh token.
+            return Err(ActAsError::Unexpected.into());
+        }
         match tokens.id_token().cloned() {
             Some(id_token) => {
                 let claims = self.verify(&id_token, None).await?;
@@ -171,12 +271,14 @@ impl Client {
             ("token_type_hint", hint.as_str()),
         ];
         let auth = self.client_auth(&mut form);
-        let (status, body) =
-            http::post_form(&self.http, "revocation", endpoint, &form, auth).await?;
-        if (200..300).contains(&status) {
+        let answer = self
+            .http
+            .post_form("revocation", endpoint, &form, auth)
+            .await?;
+        if (200..300).contains(&answer.status) {
             Ok(())
         } else {
-            Err(http::error_of("revocation", status, &body))
+            Err(http::error_of("revocation", &answer))
         }
     }
 
@@ -186,7 +288,9 @@ impl Client {
             .metadata
             .userinfo_endpoint()
             .ok_or_else(|| Error::Configuration("the issuer has no userinfo endpoint".into()))?;
-        http::get_json(&self.http, "userinfo", endpoint, Auth::Bearer(access_token)).await
+        self.http
+            .get_json("userinfo", endpoint, Auth::Bearer(access_token))
+            .await
     }
 
     /// [`Client::userinfo`], refused unless it is about `subject`, the `sub` of the sign-in's ID token (OpenID
@@ -219,29 +323,28 @@ impl Client {
         id_token: &Secret,
         nonce: Option<&Secret>,
     ) -> Result<IdTokenClaims, Error> {
-        let expected = Expected {
+        id_token::verify(id_token, &self.expected(nonce), &self.keys, &self.http).await
+    }
+
+    fn expected<'a>(&'a self, nonce: Option<&'a Secret>) -> Expected<'a> {
+        Expected {
             issuer: self.metadata.issuer(),
             client_id: self.config.client_id(),
             nonce,
             algorithms: self.metadata.id_token_signing_alg_values_supported(),
             clock_skew: self.config.skew(),
-        };
-        id_token::verify(id_token, &expected, &self.keys, &self.http).await
+        }
     }
 
     /// `POST` to the token endpoint, with the client's authentication.
     async fn token_request(&self, form: &[(&str, &str)]) -> Result<Tokens, Error> {
         let mut form = form.to_vec();
         let auth = self.client_auth(&mut form);
-        let (status, body) = http::post_form(
-            &self.http,
-            "token",
-            self.metadata.token_endpoint(),
-            &form,
-            auth,
-        )
-        .await?;
-        let response: TokenResponse = http::parse("token", status, &body)?;
+        let answer = self
+            .http
+            .post_form("token", self.metadata.token_endpoint(), &form, auth)
+            .await?;
+        let response: TokenResponse = http::parse("token", &answer)?;
         response.into_tokens(SystemTime::now())
     }
 

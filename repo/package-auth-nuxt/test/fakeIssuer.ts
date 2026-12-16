@@ -1,8 +1,9 @@
 /**
- * A fake issuer on 127.0.0.1: discovery, JWKS, token, userinfo and revocation, with knobs that make it misbehave in
- * the ways the module must refuse. It signs with the synthetic key of `testdata/`.
+ * A fake issuer on 127.0.0.1: discovery, JWKS, token, userinfo and revocation, the active Organization and its
+ * switch, and the Console's Log in as, with knobs that make it misbehave in the ways the module must refuse. It signs
+ * with the synthetic key of `testdata/`.
  */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -17,6 +18,15 @@ const ISSUER_JWK = JSON.parse(testdata('issuer-es256.jwk.json')) as Record<strin
 export const CLIENT_ID = 'test-app'
 export const CLIENT_SECRET = 'test-secret'
 export const SUBJECT = 'person-1'
+export const ORGANIZATION = '6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f'
+export const OTHER_ORGANIZATION = '0b1c2d3e-4f5a-4b6c-9d7e-8f9a0b1c2d3e'
+export const SESSION = '3a4b5c6d-7e8f-4a0b-8c1d-2e3f4a5b6c7d'
+export const STAFF = 'staff-1'
+
+/** How the answer to a Log in as code is wrong. */
+export type ActAsMode
+  = | 'good' | 'wrong_sid' | 'no_act' | 'wrong_client' | 'expired' | 'other_key' | 'no_act_as' | 'wrong_aud' | 'wrong_org'
+    | 'wrong_iss'
 
 export type IdTokenMode
   = | 'good' | 'none' | 'wrong_nonce' | 'no_nonce' | 'wrong_audience' | 'many_audiences' | 'wrong_issuer'
@@ -34,9 +44,30 @@ export interface FakeIssuer {
     revoked: string[]
     basicAuthSeen: boolean
     gateHeader?: string
+    /** The `x-gate` header of every call, with its path. */
+    gateSeen: Array<{ path: string, value?: string }>
+    /** The hint of every revocation. */
+    revocationHints: string[]
+    /** The Organization the token answers name; `undefined` for a person with several who chose none. */
+    activeOrganization?: string
+    /** Refuses a switch of Organization with `organization_not_admitted`, `blocked` and a reason. */
+    refuseSwitch: boolean
+    /** Refuses a refresh with `organization_not_admitted`. */
+    refuseRefresh: boolean
+    /** The token endpoint answers 429 with this `Retry-After`. */
+    tooManyRequests?: string
+    actAs: ActAsMode
+    /** Seconds until the end of a Log in as session. */
+    actAsSeconds: number
+    /** A person's code is answered with `act_as`, as if it were a Log in as one. */
+    actAsOnPersonCode: boolean
   }
+  /** The Console's address of Log in as, on this server (which never answers it: `authorizeActAs` does). */
+  actAsEndpoint: string
   /** What the issuer's page does: records the request and gives the query of its redirect. */
   authorize(url: string): string
+  /** What the Console's act-as page does: a code bound to the `session` asked for, and the `state`; no `iss`. */
+  authorizeActAs(url: string): string
   close(): Promise<void>
 }
 
@@ -49,7 +80,7 @@ function body(request: IncomingMessage): Promise<URLSearchParams> {
 }
 
 export async function startFakeIssuer(): Promise<FakeIssuer> {
-  const codes = new Map<string, { challenge: string, nonce?: string, redirect: string }>()
+  const codes = new Map<string, { challenge: string, nonce?: string, redirect: string, session?: string }>()
   const knobs: FakeIssuer['knobs'] = {
     openidDocument: true,
     issSupported: true,
@@ -58,6 +89,14 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
     refreshCounter: 0,
     revoked: [],
     basicAuthSeen: false,
+    gateSeen: [],
+    revocationHints: [],
+    activeOrganization: ORGANIZATION,
+    refuseSwitch: false,
+    refuseRefresh: false,
+    actAs: 'good',
+    actAsSeconds: 1800,
+    actAsOnPersonCode: false,
   }
   let issuer = ''
 
@@ -112,12 +151,32 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
     return new SignJWT(claims).setProtectedHeader({ alg: 'ES256', kid: 'issuer-key' }).sign(key)
   }
 
+  /** The access token of a Log in as session: a JWT of the issuer, with the session's end as `exp`. */
+  const actAsToken = async (session: string, endsAt: number): Promise<string> => {
+    const now = Math.floor(Date.now() / 1000)
+    const mode = knobs.actAs
+    const claims: JWTPayload & Record<string, unknown> = {
+      iss: issuer, sub: SUBJECT, aud: 'organization', org: ORGANIZATION, iat: now, exp: endsAt, jti: randomUUID(),
+      auth_time: now, client_id: CLIENT_ID, act: { sub: STAFF }, sid: session,
+    }
+    if (mode === 'wrong_sid') claims.sid = randomUUID()
+    if (mode === 'no_act') delete claims.act
+    if (mode === 'wrong_client') claims.client_id = 'another-app'
+    if (mode === 'expired') claims.exp = now - 3600
+    if (mode === 'wrong_aud') claims.aud = CLIENT_ID
+    if (mode === 'wrong_org') claims.org = OTHER_ORGANIZATION
+    if (mode === 'wrong_iss') claims.iss = 'https://evil.example'
+    const key = await importPKCS8(mode === 'other_key' ? OTHER_KEY : ISSUER_KEY, 'ES256')
+    return new SignJWT(claims).setProtectedHeader({ alg: 'ES256', kid: 'issuer-key', typ: 'at+jwt' }).sign(key)
+  }
+
   const server: Server = createServer(async (request, response) => {
     const url = new URL(request.url ?? '/', issuer)
     const json = (status: number, value: unknown) => {
       response.writeHead(status, { 'Content-Type': 'application/json' })
       response.end(JSON.stringify(value))
     }
+    knobs.gateSeen.push({ path: url.pathname, value: request.headers['x-gate'] as string | undefined })
     switch (url.pathname) {
       case '/.well-known/openid-configuration':
         knobs.gateHeader = request.headers['x-gate'] as string | undefined
@@ -133,12 +192,17 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
         const form = await body(request)
         if (!clientOk(request.headers.authorization, form)) return json(400, { error: 'invalid_client' })
         knobs.revoked.push(form.get('token') ?? '')
+        knobs.revocationHints.push(form.get('token_type_hint') ?? '')
         response.writeHead(200)
         return response.end()
       }
       case '/token': {
         const form = await body(request)
         if (!clientOk(request.headers.authorization, form)) return json(400, { error: 'invalid_client' })
+        if (knobs.tooManyRequests !== undefined) {
+          response.writeHead(429, { 'Retry-After': knobs.tooManyRequests })
+          return response.end()
+        }
         let nonce: string | undefined
         if (form.get('grant_type') === 'authorization_code') {
           const issued = codes.get(form.get('code') ?? '')
@@ -147,10 +211,33 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
           if (!issued || computed !== issued.challenge || form.get('redirect_uri') !== issued.redirect) {
             return json(400, { error: 'invalid_grant' })
           }
+          if (issued.session !== undefined) {
+            // A Log in as answer: no refresh token, no ID token.
+            const endsAt = Math.floor(Date.now() / 1000) + knobs.actAsSeconds
+            const answer: Record<string, unknown> = {
+              access_token: await actAsToken(issued.session, endsAt),
+              token_type: 'Bearer',
+              expires_in: knobs.expiresIn,
+              active_organization: ORGANIZATION,
+              act_as: { session: issued.session, ends_at: new Date(endsAt * 1000).toISOString() },
+            }
+            if (knobs.actAs === 'no_act_as') delete answer.act_as
+            return json(200, answer)
+          }
           nonce = issued.nonce
         }
         else if (form.get('grant_type') === 'refresh_token') {
           if (form.get('refresh_token') !== `refresh-${knobs.refreshCounter}`) return json(400, { error: 'invalid_grant' })
+          const organization = form.get('organization_id')
+          if ((organization !== null && knobs.refuseSwitch) || knobs.refuseRefresh) {
+            return json(403, {
+              error: 'organization_not_admitted',
+              error_description: 'the app may not work in this Organization',
+              refusal: 'blocked',
+              reason: 'Only insurance brokers',
+            })
+          }
+          if (organization !== null) knobs.activeOrganization = organization
           knobs.refreshCounter += 1
         }
         else {
@@ -163,6 +250,8 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
           refresh_token: `refresh-${knobs.refreshCounter}`,
           scope: 'openid profile email',
         }
+        if (knobs.activeOrganization !== undefined) answer.active_organization = knobs.activeOrganization
+        if (knobs.actAsOnPersonCode) answer.act_as = { session: SESSION, ends_at: new Date(Date.now() + 1_800_000).toISOString() }
         const token = await idToken(nonce)
         if (token) answer.id_token = token
         return json(200, answer)
@@ -179,6 +268,9 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
       return issuer
     },
     knobs,
+    get actAsEndpoint() {
+      return `${issuer}/console/act-as/authorize`
+    },
     authorize(address) {
       const query = new URL(address).searchParams
       const code = `code-${codes.size}-${Math.random().toString(36).slice(2)}`
@@ -188,6 +280,16 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
         redirect: query.get('redirect_uri') ?? '',
       })
       return new URLSearchParams({ code, state: query.get('state') ?? '', iss: issuer }).toString()
+    },
+    authorizeActAs(address) {
+      const query = new URL(address).searchParams
+      const code = `act-as-code-${codes.size}-${Math.random().toString(36).slice(2)}`
+      codes.set(code, {
+        challenge: query.get('code_challenge') ?? '',
+        redirect: query.get('redirect_uri') ?? '',
+        session: query.get('session') ?? '',
+      })
+      return new URLSearchParams({ code, state: query.get('state') ?? '' }).toString()
     },
     close: () => new Promise(resolve => server.close(() => resolve())),
   }

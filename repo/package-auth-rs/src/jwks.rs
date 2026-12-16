@@ -7,7 +7,7 @@ use jsonwebtoken::jwk::{Jwk, JwkSet};
 use jsonwebtoken::{Algorithm, DecodingKey};
 use url::Url;
 
-use crate::http::{self, Auth};
+use crate::http::{Auth, Http};
 use crate::{Error, IdTokenError};
 
 /// How long the keys are used before they are fetched again.
@@ -42,7 +42,7 @@ impl JwksCache {
     /// fetched again; a key the cache does not know is fetched again at most every [`MIN_REFETCH`].
     pub(crate) async fn key_for(
         &self,
-        client: &reqwest::Client,
+        http: &Http,
         kid: Option<&str>,
         alg: Algorithm,
     ) -> Result<DecodingKey, Error> {
@@ -57,7 +57,7 @@ impl JwksCache {
                 return Err(IdTokenError::UnknownKey.into());
             }
         }
-        let keys = self.fetch(client).await?;
+        let keys = self.fetch(http).await?;
         select(&keys, kid, alg)?.ok_or_else(|| IdTokenError::UnknownKey.into())
     }
 
@@ -71,12 +71,12 @@ impl JwksCache {
             .map(|fetched| (Arc::clone(&fetched.keys), fetched.at))
     }
 
-    async fn fetch(&self, client: &reqwest::Client) -> Result<Arc<JwkSet>, Error> {
+    async fn fetch(&self, http: &Http) -> Result<Arc<JwkSet>, Error> {
         let uri = self
             .uri
             .as_ref()
             .ok_or_else(|| Error::Discovery("the issuer publishes no jwks_uri".into()))?;
-        let keys: Arc<JwkSet> = Arc::new(http::get_json(client, "jwks", uri, Auth::None).await?);
+        let keys: Arc<JwkSet> = Arc::new(http.get_json("jwks", uri, Auth::None).await?);
         let mut fetched = self
             .fetched
             .lock()

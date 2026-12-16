@@ -16,7 +16,14 @@
 //! - with the `native` feature, **the sign-in of a native app** (RFC 8252): a one-shot listener on `127.0.0.1` and
 //!   the system browser;
 //! - with the `web` feature, **the sign-in of a web app's server**: the pending sign-in and the session in cookies
-//!   sealed with AES-256-GCM, and the page to return to restricted to this site.
+//!   sealed with AES-256-GCM, and the page to return to restricted to this site;
+//! - **the active Organization** of the tokens, and the switch to another of the person's Organizations;
+//! - **Log in as**: the sign-in of a member of MooNitoring's staff acting as a person, for the first-party web apps
+//!   MooNitoring launches, with its session verified and never renewed;
+//! - **the issuer's refusals as typed errors** ([`OAuthError`], [`OAuthErrorKind`]), with MooNitoring's `refusal`
+//!   and `reason`, and the wait of a `429`;
+//! - **headers made before every call** ([`HeaderSource`]), for a gate in front of the issuer whose credential
+//!   expires, and **metadata the application keeps itself** ([`Client::with_metadata`]).
 //!
 //! Tokens, codes, verifiers and client secrets are [`Secret`]s: never shown by `Debug`, wiped from memory when
 //! dropped.
@@ -41,6 +48,7 @@
 //! # }
 //! ```
 
+mod act_as;
 mod authorization;
 mod callback;
 mod claims;
@@ -49,6 +57,7 @@ mod config;
 mod discovery;
 mod environment;
 mod error;
+mod headers;
 mod http;
 mod id_token;
 mod jwks;
@@ -61,6 +70,7 @@ mod userinfo;
 #[cfg(feature = "web")]
 mod web;
 
+pub use act_as::ActAs;
 pub use authorization::{AuthorizationOptions, AuthorizationRequest, PendingAuthorization};
 pub use callback::CallbackParams;
 pub use claims::{Audience, IdTokenClaims};
@@ -68,7 +78,8 @@ pub use client::{Client, TokenTypeHint};
 pub use config::ClientConfig;
 pub use discovery::ProviderMetadata;
 pub use environment::{Environment, Issuer};
-pub use error::{CallbackError, Error, IdTokenError};
+pub use error::{ActAsError, CallbackError, Error, IdTokenError, OAuthError, OAuthErrorKind};
+pub use headers::{HeaderFuture, HeaderSource};
 #[cfg(feature = "native")]
 pub use native::{Browser, LoopbackListener, NativeSignIn, SystemBrowser};
 pub use pkce::Pkce;

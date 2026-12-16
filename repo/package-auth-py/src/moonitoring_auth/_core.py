@@ -5,38 +5,43 @@ from __future__ import annotations
 import base64
 import dataclasses
 import json
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote_plus
 
 import httpx
 
+from ._checks import looks_like_uuid, refuse_reserved_header
+from .act_as import announced_session, check_act_as_endpoint
 from .authorization import (
     AuthorizationOptions,
     AuthorizationRequest,
     CallbackParams,
     PendingAuthorization,
+    build_act_as_request,
     build_request,
     check_callback,
-    printable,
 )
 from .config import ClientConfig
 from .errors import (
+    ActAsError,
+    ActAsReason,
     ConfigurationError,
+    DiscoveryError,
     IdTokenError,
     IdTokenReason,
     InvalidResponseError,
-    OAuthError,
-    StatusError,
     UnreachableError,
 )
 from .id_token import Expected, JwksCache
 from .metadata import ProviderMetadata
+from .refusals import refusal_of
 from .secret import Secret
 from .tokens import Tokens
 
 #: The largest answer read from the issuer.
 MAX_BODY_BYTES = 256 * 1024
-USER_AGENT = "moonitoring-auth-python/0.1.0"
+USER_AGENT = "moonitoring-auth-python/0.2.0"
 _REFRESH_RESERVED = frozenset({"grant_type", "refresh_token", "client_id", "client_secret"})
 
 
@@ -61,29 +66,48 @@ def base_headers(config: ClientConfig) -> dict[str, str]:
     return headers
 
 
+def check_config(config: ClientConfig) -> None:
+    """Refuses, before anything is sent, a fixed header the client sets itself and an unsafe ``act_as_endpoint``."""
+    for name, _ in config.headers:
+        refuse_reserved_header(name)
+    check_act_as_endpoint(config)
+
+
+def given_metadata(config: ClientConfig, document: object) -> ProviderMetadata:
+    """The issuer's metadata given by the application: checked like a discovered document, and it must announce the
+    ``iss`` of RFC 9207, since nothing proves it is the issuer's own."""
+    given = dict(document) if isinstance(document, Mapping) else document
+    metadata = ProviderMetadata.from_document(given, config.resolved_issuer)
+    if not metadata.authorization_response_iss_parameter_supported:
+        raise DiscoveryError("the given metadata does not announce authorization_response_iss_parameter_supported")
+    return metadata
+
+
+def with_source(headers: dict[str, str], extra: object) -> httpx.Headers:
+    """The headers of a call: the static ones, then those of the header source, which win over a static one of the
+    same name. A header the client sets itself is refused, and the call is not sent."""
+    if not isinstance(extra, Mapping):
+        raise ConfigurationError("the header source did not return a mapping of headers")
+    merged = httpx.Headers(headers)
+    for name, value in extra.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise ConfigurationError("the header source returned a header that is not text")
+        refuse_reserved_header(name)
+        merged[name] = value
+    return merged
+
+
 def read_json(endpoint: str, response: httpx.Response) -> Any:
     """The JSON of a 2xx answer, or the error it means."""
     body = response.content
     if len(body) > MAX_BODY_BYTES:
         raise InvalidResponseError(endpoint, "the answer is larger than allowed")
     if not 200 <= response.status_code < 300:
-        raise error_of(endpoint, response.status_code, body)
+        raise refusal_of(endpoint, response.status_code, body, response.headers.get("retry-after"))
     try:
         return json.loads(body)
     except ValueError as error:
         raise InvalidResponseError(endpoint, "the answer is not JSON") from error
-
-
-def error_of(endpoint: str, status: int, body: bytes) -> Exception:
-    try:
-        document = json.loads(body)
-    except ValueError:
-        document = None
-    error = document.get("error") if isinstance(document, dict) else None
-    if isinstance(error, str) and 0 < len(error) <= 128 and error.isprintable() and '"' not in error:
-        description = document.get("error_description") if isinstance(document, dict) else None
-        return OAuthError(error, printable(description) if isinstance(description, str) else None)
-    return StatusError(endpoint, status)
 
 
 def unreachable(endpoint: str, error: httpx.HTTPError) -> UnreachableError:
@@ -94,14 +118,22 @@ class Core:
     """A client of one issuer once discovery is done: builds every request and reads every answer."""
 
     def __init__(self, config: ClientConfig, metadata: ProviderMetadata) -> None:
+        check_config(config)
         self.config = config
         self.metadata = metadata
         self.keys = JwksCache()
 
     def authorization_request(self, options: AuthorizationOptions) -> AuthorizationRequest:
+        session = options.act_as_session
+        if session is not None and not looks_like_uuid(session):
+            raise ActAsError(ActAsReason.INVALID_SESSION)
         redirect_uri = options.redirect_uri or self.config.redirect_uri
         if redirect_uri is None:
             raise ConfigurationError("no redirect URI is configured")
+        if session is not None:
+            if self.config.act_as_endpoint is None:
+                raise ConfigurationError("no act-as endpoint is configured")
+            return build_act_as_request(self.config.act_as_endpoint, self.config.client_id, redirect_uri, session)
         scopes = options.scopes if options.scopes is not None else self.config.scopes
         return build_request(self.metadata, self.config.client_id, redirect_uri, scopes, options)
 
@@ -121,6 +153,11 @@ class Core:
         if _REFRESH_RESERVED & params.keys():
             raise ConfigurationError("a refresh parameter is set by the client itself")
         return self.token_request({"grant_type": "refresh_token", "refresh_token": refresh_token.expose(), **params})
+
+    def switch_organization(self, refresh_token: Secret, organization_id: str) -> Request:
+        if not looks_like_uuid(organization_id):
+            raise ConfigurationError("the Organization id is not a UUID")
+        return self.refresh(refresh_token, {"organization_id": organization_id})
 
     def token_request(self, form: dict[str, str]) -> Request:
         headers = base_headers(self.config)
@@ -158,6 +195,12 @@ class Core:
     @staticmethod
     def tokens(response: httpx.Response) -> Tokens:
         return Tokens.from_response(read_json("token", response))
+
+    @staticmethod
+    def act_as_session(pending: PendingAuthorization, tokens: Tokens) -> str | None:
+        """The Log in as session whose access token is still to verify, once the answer is checked against
+        ``pending``; ``None`` for a person's sign-in."""
+        return announced_session(pending, tokens)
 
     def _authenticate(self, form: dict[str, str], headers: dict[str, str]) -> None:
         secret = self.config.client_secret

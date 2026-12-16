@@ -3,27 +3,46 @@ import {
   getQuery,
   getRequestHeader,
   getRequestURL,
+  readBody,
   sendRedirect,
   sendNoContent,
+  setResponseHeader,
   useSession,
   type H3Event,
 } from 'h3'
-import { MoonitoringAuthError, safeReturnTo, type PendingAuthorization } from '@moonitoring/auth'
+import { MoonitoringAuthError, safeReturnTo, type Fetch, type PendingAuthorization } from '@moonitoring/auth'
 import { createMoonitoringAuth, type AuthConfig, type MoonitoringAuth, type Tokens } from './client'
-import type { MoonitoringUser } from '../../types'
+import type { MoonitoringSession, MoonitoringSessionAnswer, MoonitoringUser } from '../../types'
 
-export type { MoonitoringUser } from '../../types'
+export type { MoonitoringActAs, MoonitoringSession, MoonitoringSessionAnswer, MoonitoringUser } from '../../types'
 
 /** How long a sign-in may take at the issuer. */
 const SIGN_IN_SECONDS = 600
 /** Renew the access token this long before it expires. */
 const RENEW_BEFORE_SECONDS = 60
 
+/** The sealed session. Every member is optional, so a cookie sealed by an older version still opens. */
 interface SessionData {
   accessToken?: string
   refreshToken?: string
   expiresAt?: number
   user?: MoonitoringUser
+  activeOrganization?: string
+  /** A Log in as session: no refresh token, never renewed, over at `endsAt`. */
+  actAs?: { session: string, actor: string, endsAt: number }
+}
+
+/**
+ * Every member of the session, unset: h3 merges an update into the session the request's cookie holds, even after a
+ * `clear()`, so a new session names every member to leave nothing of the one it replaces.
+ */
+const NO_SESSION: { [K in keyof Required<SessionData>]: undefined } = {
+  accessToken: undefined,
+  refreshToken: undefined,
+  expiresAt: undefined,
+  user: undefined,
+  activeOrganization: undefined,
+  actAs: undefined,
 }
 
 interface SignInData {
@@ -46,15 +65,36 @@ export interface HandlerConfig extends AuthConfig {
 export interface AuthHandlers {
   auth: MoonitoringAuth
   login(event: H3Event): Promise<void>
+  /** The Console's launch address of Log in as: starts a sign-in at the Console for `?session=<uuid>`. */
+  actAs(event: H3Event): Promise<void>
   callback(event: H3Event): Promise<void>
   logout(event: H3Event): Promise<void>
-  session(event: H3Event): Promise<{ user: MoonitoringUser | null }>
+  /** `POST { organizationId }`: switches the session's active Organization. */
+  organization(event: H3Event): Promise<{ activeOrganization: string | null }>
+  session(event: H3Event): Promise<MoonitoringSessionAnswer>
   /** The person's access token, renewed when it is about to expire; `null` when nobody is signed in. */
   accessToken(event: H3Event): Promise<string | null>
   user(event: H3Event): Promise<MoonitoringUser | null>
+  /** The session as the app's server may see it (never a token), or `null`. */
+  getSession(event: H3Event): Promise<MoonitoringSession | null>
 }
 
-export function createAuthHandlers(config: HandlerConfig, fetcher?: typeof globalThis.fetch): AuthHandlers {
+/** What an error answer may say about a refusal: never a token, never the server's free text but the reason. */
+function refusalData(error: MoonitoringAuthError): Record<string, string> {
+  const data: Record<string, string> = { code: error.code }
+  if (error.oauthError) data.oauthError = error.oauthError
+  if (error.refusal) data.refusal = error.refusal
+  if (error.reason) data.reason = error.reason
+  return data
+}
+
+/** Refusals of a renewal that end the session: the refresh token is spent or refused. */
+function endsSession(error: unknown): error is MoonitoringAuthError {
+  return error instanceof MoonitoringAuthError
+    && (error.code === 'oauth' || error.code === 'subject_mismatch' || error.code.startsWith('id_token') || error.code.startsWith('act_as'))
+}
+
+export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): AuthHandlers {
   if (!config.sessionPassword || config.sessionPassword.length < 32) {
     throw new MoonitoringAuthError('configuration', 'the session password must be at least 32 characters')
   }
@@ -74,11 +114,36 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: typeof globa
     cookie,
   })
 
+  const revokeQuietly = async (token: string, hint: 'refresh_token' | 'access_token') => {
+    try {
+      await auth.revoke(token, hint)
+    }
+    catch (error) {
+      // The session is gone here; the token expires on its own. Never logged with its value.
+      console.warn(`moonitoring-auth: the ${hint === 'access_token' ? 'access' : 'refresh'} token was forgotten but not revoked`, (error as Error).message)
+    }
+  }
+
+  const startSignIn = async (event: H3Event, request: { url: string, pending: PendingAuthorization }, returnTo: string) => {
+    const signIn = await signInOf(event)
+    await signIn.clear()
+    await signIn.update({ pending: request.pending, returnTo })
+    await sendRedirect(event, request.url, 302)
+  }
+
   const accessToken = async (event: H3Event): Promise<string | null> => {
     const session = await sessionOf(event)
     const data = session.data
     if (!data.accessToken || !data.user) return null
     const now = Math.floor(Date.now() / 1000)
+    if (data.actAs) {
+      // A Log in as session is never renewed: past its end it is over.
+      if (now >= data.actAs.endsAt || (data.expiresAt !== undefined && now >= data.expiresAt)) {
+        await session.clear()
+        return null
+      }
+      return data.accessToken
+    }
     if (data.expiresAt === undefined || now + RENEW_BEFORE_SECONDS < data.expiresAt) return data.accessToken
     if (!data.refreshToken) {
       await session.clear()
@@ -89,8 +154,9 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: typeof globa
       tokens = await auth.refresh(data.refreshToken)
     }
     catch (error) {
-      // A refused renewal (revoked, expired, reused) ends the session; anything else is passed on.
-      if (error instanceof MoonitoringAuthError && (error.code === 'oauth' || error.code.startsWith('id_token'))) {
+      // A refused renewal (revoked, expired, reused, no longer admitted) ends the session; anything else is passed on.
+      if (endsSession(error)) {
+        if (error.oauthKind === 'organization_not_admitted') await revokeQuietly(data.refreshToken, 'refresh_token')
         await session.clear()
         return null
       }
@@ -104,8 +170,20 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: typeof globa
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken ?? data.refreshToken,
       expiresAt: tokens.expiresAt,
+      activeOrganization: tokens.activeOrganization,
     })
     return tokens.accessToken
+  }
+
+  const getSession = async (event: H3Event): Promise<MoonitoringSession | null> => {
+    if (!(await accessToken(event))) return null
+    const data = (await sessionOf(event)).data
+    if (!data.user) return null
+    return {
+      user: data.user,
+      activeOrganization: data.activeOrganization ?? null,
+      actAs: data.actAs ? { actor: data.actAs.actor, endsAt: data.actAs.endsAt } : null,
+    }
   }
 
   return {
@@ -114,11 +192,23 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: typeof globa
     async login(event) {
       const returnTo = safeReturnTo(getQuery(event).returnTo)
       const prompt = getQuery(event).prompt === 'login' ? 'login' : undefined
-      const { url, pending } = await auth.authorizationRequest({ prompt })
-      const signIn = await signInOf(event)
-      await signIn.clear()
-      await signIn.update({ pending, returnTo })
-      await sendRedirect(event, url, 302)
+      await startSignIn(event, await auth.authorizationRequest({ prompt }), returnTo)
+    },
+
+    async actAs(event) {
+      if (!config.actAsEndpoint) throw createError({ statusCode: 404, statusMessage: 'Log in as is not available.' })
+      const session = getQuery(event).session
+      let request: { url: string, pending: PendingAuthorization }
+      try {
+        request = await auth.authorizationRequest({ actAs: typeof session === 'string' ? session : '' })
+      }
+      catch (error) {
+        if (error instanceof MoonitoringAuthError && error.code === 'act_as_invalid_session') {
+          throw createError({ statusCode: 400, statusMessage: 'The Log in as session is not valid.', data: { code: error.code } })
+        }
+        throw error
+      }
+      await startSignIn(event, request, '/')
     },
 
     async callback(event) {
@@ -134,24 +224,47 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: typeof globa
       }
       catch (error) {
         if (error instanceof MoonitoringAuthError) {
-          const declined = error.code === 'access_denied'
+          const declined = error.code === 'access_denied' || error.oauthKind === 'access_denied'
+          const notAdmitted = error.oauthKind === 'organization_not_admitted'
           throw createError({
-            statusCode: declined ? 403 : 400,
-            statusMessage: declined ? 'The sign-in was declined.' : 'The sign-in could not be completed.',
-            data: { code: error.code },
+            statusCode: declined || notAdmitted ? 403 : 400,
+            statusMessage: declined
+              ? 'The sign-in was declined.'
+              : notAdmitted ? 'The app may not work in this Organization.' : 'The sign-in could not be completed.',
+            data: refusalData(error),
           })
         }
         throw error
       }
+      const session = await sessionOf(event)
+      // A session this browser had is replaced: its token is revoked first, so it cannot outlive it.
+      const previous = session.data
+      if (previous.actAs && previous.accessToken) await revokeQuietly(previous.accessToken, 'access_token')
+      else if (!previous.actAs && previous.refreshToken) await revokeQuietly(previous.refreshToken, 'refresh_token')
+      if (tokens.actAs) {
+        const { session: id, subject, actor, endsAt } = tokens.actAs
+        await session.clear()
+        await session.update({
+          ...NO_SESSION,
+          accessToken: tokens.accessToken,
+          expiresAt: Math.min(tokens.expiresAt ?? endsAt, endsAt),
+          actAs: { session: id, actor, endsAt },
+          user: { sub: subject },
+          activeOrganization: tokens.activeOrganization,
+        })
+        await sendRedirect(event, safeReturnTo(returnTo), 302)
+        return
+      }
       const claims = tokens.claims
       if (!claims) throw createError({ statusCode: 400, statusMessage: 'The sign-in could not be completed.' })
-      const session = await sessionOf(event)
       await session.clear()
       await session.update({
+        ...NO_SESSION,
         accessToken: tokens.accessToken,
         refreshToken: tokens.refreshToken,
         expiresAt: tokens.expiresAt,
         user: { sub: claims.sub, name: claims.name, email: claims.email, picture: claims.picture },
+        activeOrganization: tokens.activeOrganization,
       })
       await sendRedirect(event, safeReturnTo(returnTo), 302)
     },
@@ -159,29 +272,69 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: typeof globa
     async logout(event) {
       if (!sameOrigin(event)) throw createError({ statusCode: 403, statusMessage: 'Sign-out is accepted only from this site.' })
       const session = await sessionOf(event)
-      const refreshToken = session.data.refreshToken
+      const { refreshToken, accessToken: token, actAs } = session.data
       await session.clear()
-      if (refreshToken) {
-        try {
-          await auth.revoke(refreshToken)
-        }
-        catch (error) {
-          // The session is gone here; the token expires on its own. Never logged with its value.
-          console.warn('moonitoring-auth: the refresh token was forgotten but not revoked', (error as Error).message)
-        }
-      }
+      // A Log in as session ends when its access token is revoked; a person's, with the refresh token's chain.
+      if (actAs && token) await revokeQuietly(token, 'access_token')
+      else if (!actAs && refreshToken) await revokeQuietly(refreshToken, 'refresh_token')
       sendNoContent(event, 204)
     },
 
+    async organization(event) {
+      if (!sameOrigin(event)) throw createError({ statusCode: 403, statusMessage: 'A switch is accepted only from this site.' })
+      const session = await sessionOf(event)
+      const data = session.data
+      if (!data.accessToken || !data.user) throw createError({ statusCode: 401, statusMessage: 'Nobody is signed in.' })
+      if (data.actAs) throw createError({ statusCode: 409, statusMessage: 'A Log in as session keeps its Organization.' })
+      const body = await readBody<{ organizationId?: unknown } | undefined>(event).catch(() => undefined)
+      const organizationId = body?.organizationId
+      if (typeof organizationId !== 'string') throw createError({ statusCode: 400, statusMessage: 'The Organization id is not valid.' })
+      if (!data.refreshToken) throw createError({ statusCode: 409, statusMessage: 'This session cannot switch.' })
+      let tokens: Tokens
+      try {
+        tokens = await auth.switchOrganization(data.refreshToken, organizationId, data.user.sub)
+      }
+      catch (error) {
+        if (error instanceof MoonitoringAuthError) {
+          if (error.code === 'configuration') {
+            throw createError({ statusCode: 400, statusMessage: 'The Organization id is not valid.' })
+          }
+          // The issuer refused the switch: the session stays as it was.
+          if (error.code === 'oauth') {
+            throw createError({ statusCode: 403, statusMessage: 'The switch was refused.', data: refusalData(error) })
+          }
+          if (error.code === 'too_many_requests') {
+            if (error.retryAfter !== undefined) setResponseHeader(event, 'retry-after', error.retryAfter)
+            throw createError({ statusCode: 429, statusMessage: 'Too many requests.', data: { code: error.code } })
+          }
+          // The issuer answered but the answer was refused: its refresh token is spent, so the session ends.
+          if (endsSession(error)) {
+            await session.clear()
+            throw createError({ statusCode: 401, statusMessage: 'The session has ended.', data: { code: error.code } })
+          }
+        }
+        throw error
+      }
+      await session.update({
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken ?? data.refreshToken,
+        expiresAt: tokens.expiresAt,
+        activeOrganization: tokens.activeOrganization,
+      })
+      return { activeOrganization: tokens.activeOrganization ?? null }
+    },
+
     async session(event) {
-      return { user: (await accessToken(event)) ? ((await sessionOf(event)).data.user ?? null) : null }
+      return (await getSession(event)) ?? { user: null, activeOrganization: null, actAs: null }
     },
 
     accessToken,
 
     async user(event) {
-      return (await accessToken(event)) ? ((await sessionOf(event)).data.user ?? null) : null
+      return (await getSession(event))?.user ?? null
     },
+
+    getSession,
   }
 }
 
