@@ -144,6 +144,20 @@ address of its own** gives the metadata instead of discovering it:
 (it names the configured issuer, and only `https` endpoints) and must announce
 `authorization_response_iss_parameter_supported`, so that a callback without `iss` is refused.
 
+## When the keys cannot be fetched
+
+**The issuer's keys are fetched before a grant, never only after it.** Before a code exchange, a refresh or a switch,
+the client fetches the keys when it has none or they are older than `ClientConfig::keys_max_age` (ten minutes). If
+that fetch fails, it keeps **the last good keys**; with none at all it stops there, before the grant, so the refresh
+token is not spent. While verifying, a key it holds is used whatever its age; an unknown key is fetched again at most
+every 30 seconds.
+
+**Every failed fetch is `Error::KeysUnavailable`**: unreachable, a timeout, a `429`, a `503`, a proxy's `401` (never
+read as the app's own `invalid_client`). When it happens after a grant was answered, the error **carries the new
+tokens** (`tokens`), already rotated and not verified. **Keep at least their refresh token**, since the one sent is
+spent: a web session does it with `session.keep_rotated_refresh_token(&tokens)`, which also marks the access token to
+renew, so the next request renews again and verifies.
+
 ## A development issuer in Docker
 
 **Plain `http` is accepted only to this computer** (`127.0.0.1`, `[::1]`, `localhost`), issuer and endpoints alike,
@@ -167,7 +181,7 @@ relay is for one machine only**: an issuer on another machine needs `https` (TLS
 
 | | |
 | --- | --- |
-| `ClientConfig` | `new(client_id)`, `client_secret`, `redirect_uri`, `scopes` (`openid profile email`), `environment` (`Production`), `issuer`, `timeout`, `clock_skew`, `header`, `header_source`, `act_as_endpoint` |
+| `ClientConfig` | `new(client_id)`, `client_secret`, `redirect_uri`, `scopes` (`openid profile email`), `environment` (`Production`), `issuer`, `timeout`, `clock_skew`, `header`, `header_source`, `act_as_endpoint`, `keys_max_age` |
 | `Client` | `discover(config)`, `with_metadata(config, metadata)`, `authorization_request(options)`, `finish_sign_in(pending, callback)`, `refresh(token)`, `refresh_with(token, params)`, `switch_organization(token, organization_id)`, `revoke(token, hint)`, `userinfo(token)`, `userinfo_of(token, subject)`, `verify_id_token(token, nonce)`, `metadata()` |
 | `AuthorizationOptions` | `redirect_uri`, `scopes`, `prompt`, `login_hint`, `param`, `act_as` |
 | `AuthorizationRequest`, `PendingAuthorization` | the address for the browser, and what the callback needs (`restore` rebuilds it, `for_act_as` marks a Log in as sign-in) |
@@ -176,7 +190,7 @@ relay is for one machine only**: an issuer on another machine needs `https` (TLS
 | `Secret`, `Pkce`, `Issuer`, `Environment`, `ProviderMetadata` | values; `ProviderMetadata::from_json` |
 | `HeaderSource`, `HeaderFuture` | headers made before every call |
 | `native`: `NativeSignIn`, `Client::sign_in_with_browser`, `LoopbackListener`, `Browser`, `SystemBrowser` | the native flow (RFC 8252) |
-| `web`: `CookieSealer`, `WebSession`, `safe_return_to` | the web flow; `WebSession::active_organization`, `act_as`, `has_ended`, `revocation`, `with_app_data`, `app_data` |
+| `web`: `CookieSealer`, `WebSession`, `safe_return_to` | the web flow; `WebSession::active_organization`, `act_as`, `has_ended`, `revocation`, `with_app_data`, `app_data`, `keep_rotated_refresh_token` |
 | `Error`, `OAuthError`, `OAuthErrorKind`, `CallbackError`, `IdTokenError`, `ActAsError` | why something was refused |
 
 **What is refused**: a wrong or missing `state` (compared in constant time), a repeated parameter, an `iss` of another

@@ -106,7 +106,7 @@ impl Client {
                 Some(url)
             }
         };
-        let keys = JwksCache::new(metadata.jwks_uri().cloned());
+        let keys = JwksCache::new(metadata.jwks_uri().cloned(), config.keys_age());
         Ok(Self {
             config,
             metadata,
@@ -173,7 +173,21 @@ impl Client {
             ("redirect_uri", pending.redirect_uri()),
             ("code_verifier", pending.verifier().expose()),
         ];
+        // The keys first: once the code is exchanged, verifying its answer must not depend on the network.
+        self.keys.prepare(&self.http).await?;
         let tokens = self.token_request(&form).await?;
+        let kept = tokens.clone();
+        self.verified_sign_in(pending, tokens)
+            .await
+            .map_err(|error| with_tokens(error, kept))
+    }
+
+    /// The answer to a sign-in's code, verified: the Log in as session, the ID token, else the access token.
+    async fn verified_sign_in(
+        &self,
+        pending: &PendingAuthorization,
+        tokens: Tokens,
+    ) -> Result<Tokens, Error> {
         let tokens = match (pending.act_as_session(), tokens.answered_act_as()) {
             (None, None) => tokens,
             (None, Some(_)) => return Err(ActAsError::Unexpected.into()),
@@ -272,7 +286,17 @@ impl Client {
             ("refresh_token", refresh_token.expose()),
         ];
         form.extend_from_slice(params);
+        // The keys first: the refresh token is rotated by the answer, so verifying it must not depend on the network.
+        self.keys.prepare(&self.http).await?;
         let tokens = self.token_request(&form).await?;
+        let kept = tokens.clone();
+        self.verified_renewal(tokens)
+            .await
+            .map_err(|error| with_tokens(error, kept))
+    }
+
+    /// The answer to a refresh, verified: never a Log in as token, the ID token, else the access token.
+    async fn verified_renewal(&self, tokens: Tokens) -> Result<Tokens, Error> {
         if tokens.answered_act_as().is_some() {
             // A renewal is a person's: a Log in as session has no refresh token.
             return Err(ActAsError::Unexpected.into());
@@ -342,6 +366,7 @@ impl Client {
         id_token: &Secret,
         nonce: Option<&Secret>,
     ) -> Result<IdTokenClaims, Error> {
+        self.keys.prepare(&self.http).await?;
         self.verify(id_token, nonce).await
     }
 
@@ -392,5 +417,20 @@ impl Client {
                 Auth::None
             }
         }
+    }
+}
+
+/// A key fetch that failed after a grant was answered carries that answer's tokens: they are already rotated, and the
+/// application must keep at least their refresh token.
+fn with_tokens(error: Error, tokens: Tokens) -> Error {
+    match error {
+        Error::KeysUnavailable {
+            detail,
+            tokens: None,
+        } => Error::KeysUnavailable {
+            detail,
+            tokens: Some(Box::new(tokens)),
+        },
+        other => other,
     }
 }

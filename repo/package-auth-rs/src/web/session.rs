@@ -131,6 +131,20 @@ impl WebSession {
         })
     }
 
+    /// The same session after a renewal whose answer could not be verified because the issuer's keys could not be
+    /// fetched ([`Error::KeysUnavailable`] with its tokens): the new refresh token, since the one sent is spent, and
+    /// the access token marked to renew, so that the next request renews again and verifies. Seal it at once.
+    pub fn keep_rotated_refresh_token(&self, tokens: &Tokens) -> Self {
+        Self {
+            refresh_token: tokens
+                .refresh_token()
+                .cloned()
+                .or_else(|| self.refresh_token.clone()),
+            expires_at: Some(0),
+            ..self.clone()
+        }
+    }
+
     /// The same session with `data` of the application, such as the id of this sign-in, kept with the tokens in the
     /// sealed cookie and through every renewal. Keep it small: the whole sealed session must fit in a cookie, and
     /// [`CookieSealer::seal_session`](super::CookieSealer::seal_session) refuses one that does not.

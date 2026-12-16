@@ -33,6 +33,22 @@ pub const STAFF: &str = "staff-7";
 const ISSUER_KEY: &str = include_str!("../../../../testdata/issuer-es256.pem");
 const OTHER_KEY: &str = include_str!("../../../../testdata/other-es256.pem");
 const ISSUER_JWK: &str = include_str!("../../../../testdata/issuer-es256.jwk.json");
+const OTHER_JWK: &str = include_str!("../../../../testdata/other-es256.jwk.json");
+
+/// How the keys endpoint answers (`testdata/key-cache.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeysMode {
+    /// The issuer's key and `new-key`.
+    Ok,
+    /// The issuer's key only.
+    OkOld,
+    Status503,
+    Status429,
+    /// A proxy's 401, with an OAuth-shaped body.
+    Status401,
+    /// No answer within the client's timeout.
+    Timeout,
+}
 
 /// How the ID token is made, to test each refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +134,15 @@ pub struct Knobs {
     pub access_token: Option<(String, Option<String>)>,
     /// The code of a Log in as session is answered with this token and `active_organization`.
     pub act_as_token: Option<(String, Option<String>)>,
+    /// How the keys endpoint answers, and how many times it was called.
+    pub keys: KeysMode,
+    pub keys_calls: u32,
+    /// The discovery document names a keys endpoint nobody listens on.
+    pub keys_unreachable: bool,
+    /// How many grants reached the token endpoint.
+    pub grants: u32,
+    /// ID tokens are signed with `new-key` (`testdata/other-es256.pem`).
+    pub sign_with_new_key: bool,
     /// The `scope` of the last authorization request, when it had one.
     pub scope_seen: Option<Option<String>>,
 }
@@ -146,6 +171,11 @@ impl Default for Knobs {
             answer_person_with_act_as: false,
             access_token: None,
             act_as_token: None,
+            keys: KeysMode::OkOld,
+            keys_calls: 0,
+            keys_unreachable: false,
+            grants: 0,
+            sign_with_new_key: false,
             scope_seen: None,
         }
     }
@@ -276,7 +306,12 @@ fn metadata(fake: &Fake) -> Value {
         "token_endpoint": format!("{base}/token"),
         "userinfo_endpoint": format!("{base}/userinfo"),
         "revocation_endpoint": format!("{base}/revoke"),
-        "jwks_uri": format!("{base}/jwks"),
+        "jwks_uri": if knobs.keys_unreachable {
+            // A port of this computer nobody listens on: the connection is refused.
+            "http://127.0.0.1:9/jwks".to_string()
+        } else {
+            format!("{base}/jwks")
+        },
         "code_challenge_methods_supported": ["S256"],
         "id_token_signing_alg_values_supported": ["ES256"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
@@ -301,10 +336,30 @@ async fn oauth_document(State(fake): State<Arc<Fake>>) -> Response {
     Json(metadata(&fake)).into_response()
 }
 
-async fn jwks(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> Json<Value> {
+async fn jwks(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> Response {
     gate(&fake, "jwks", &headers);
-    let key: Value = serde_json::from_str(ISSUER_JWK).unwrap();
-    Json(json!({ "keys": [key] }))
+    fake.knobs().keys_calls += 1;
+    let mode = fake.knobs().keys;
+    let issuer: Value = serde_json::from_str(ISSUER_JWK).unwrap();
+    let mut new: Value = serde_json::from_str(OTHER_JWK).unwrap();
+    new["kid"] = "new-key".into();
+    match mode {
+        KeysMode::Ok => Json(json!({ "keys": [issuer, new] })).into_response(),
+        KeysMode::OkOld => Json(json!({ "keys": [issuer] })).into_response(),
+        KeysMode::Status503 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        KeysMode::Status429 => {
+            (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "7")]).into_response()
+        }
+        KeysMode::Status401 => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid_client" })),
+        )
+            .into_response(),
+        KeysMode::Timeout => {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            Json(json!({ "keys": [issuer] })).into_response()
+        }
+    }
 }
 
 fn oauth_error(error: &str) -> Response {
@@ -355,6 +410,7 @@ async fn token(
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     gate(&fake, "token", &headers);
+    fake.knobs().grants += 1;
     if fake.knobs().too_many_requests {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -545,6 +601,7 @@ fn id_token(fake: &Fake, nonce: Option<String>) -> Option<String> {
             let body = URL_SAFE_NO_PAD.encode(claims.to_string());
             format!("{header}.{body}.")
         }
+        _ if fake.knobs().sign_with_new_key => sign(&claims, OTHER_KEY, "new-key"),
         _ => sign(&claims, ISSUER_KEY, "issuer-key"),
     })
 }
@@ -628,5 +685,9 @@ pub fn access_token_case(fake: &Fake, case: &Value) -> (String, Option<String>) 
     } else {
         ISSUER_KEY
     };
-    (sign(&Value::Object(claims), key, "issuer-key"), active)
+    let kid = case
+        .get("kid")
+        .and_then(Value::as_str)
+        .unwrap_or("issuer-key");
+    (sign(&Value::Object(claims), key, kid), active)
 }
