@@ -9,7 +9,17 @@ from typing import Any
 
 import httpx
 
-from ._core import Core, Request, base_headers, check_config, given_metadata, read_json, unreachable, with_source
+from ._core import (
+    KEY_FETCH_FAILURES,
+    Core,
+    Request,
+    base_headers,
+    check_config,
+    given_metadata,
+    read_json,
+    unreachable,
+    with_source,
+)
 from .access_token import is_jwt, verify_person_token
 from .act_as import verify_access_token
 from .authorization import AuthorizationOptions, AuthorizationRequest, CallbackParams, PendingAuthorization
@@ -21,6 +31,7 @@ from .errors import (
     ConfigurationError,
     IdTokenError,
     IdTokenReason,
+    KeysUnavailableError,
     StatusError,
 )
 from .id_token import read_header, verify
@@ -89,17 +100,14 @@ class Client:
         token with the sign-in's ``nonce``. An ID token is required when the sign-in sent a ``nonce``. A Log in as
         sign-in gets ``act_as`` from its verified access token. Without an ID token, an access token that is a JWT is
         verified as an Organization token and gives the tokens their ``subject``."""
-        tokens = self._core.tokens(self._send(self._core.code_exchange(pending, callback)))
-        session = self._core.act_as_session(pending, tokens)
-        if tokens.id_token is not None:
-            tokens = tokens.with_claims(self.verify_id_token(tokens.id_token, pending.nonce))
-        elif pending.nonce is not None:
-            raise IdTokenError(IdTokenReason.MISSING)
-        if session is not None:
-            return tokens.with_act_as(self._verify_act_as(tokens.access_token, session, tokens.active_organization))
-        if tokens.id_token is None:
-            return self._with_access_token_subject(tokens)
-        return tokens
+        request = self._core.code_exchange(pending, callback)
+        self._prepare_keys()
+        tokens = self._core.tokens(self._send(request))
+        try:
+            return self._verified_sign_in(pending, tokens)
+        except KeysUnavailableError as error:
+            error.tokens = tokens
+            raise
 
     def refresh(self, refresh_token: Secret, params: dict[str, str] | None = None) -> Tokens:
         """Renews the tokens; keep the new refresh token when the answer carries one. A new ID token is verified."""
@@ -125,7 +133,12 @@ class Client:
         return info
 
     def verify_id_token(self, id_token: Secret, nonce: Secret | None = None) -> IdTokenClaims:
-        """Verifies an ID token against the issuer's keys, and its ``nonce`` when given."""
+        """Verifies an ID token against the issuer's keys, and its ``nonce`` when given. The keys are fetched first
+        when there are none or they are older than ``keys_max_age``."""
+        self._prepare_keys()
+        return self._verify_id_token(id_token, nonce)
+
+    def _verify_id_token(self, id_token: Secret, nonce: Secret | None) -> IdTokenClaims:
         expected = self._core.expected(nonce)
         alg, key = self._key(id_token, expected.algorithms)
         return verify(id_token, alg, key, expected)
@@ -142,14 +155,48 @@ class Client:
     ) -> None:
         self.close()
 
+    def _verified_sign_in(self, pending: PendingAuthorization, tokens: Tokens) -> Tokens:
+        session = self._core.act_as_session(pending, tokens)
+        if tokens.id_token is not None:
+            tokens = tokens.with_claims(self._verify_id_token(tokens.id_token, pending.nonce))
+        elif pending.nonce is not None:
+            raise IdTokenError(IdTokenReason.MISSING)
+        if session is not None:
+            return tokens.with_act_as(self._verify_act_as(tokens.access_token, session, tokens.active_organization))
+        if tokens.id_token is None:
+            return self._with_access_token_subject(tokens)
+        return tokens
+
     def _renewed(self, request: Request) -> Tokens:
+        self._prepare_keys()
         tokens = self._core.tokens(self._send(request))
         if tokens.extra.get("act_as") is not None:
             # A renewal is a person's: a Log in as session has no refresh token.
             raise ActAsError(ActAsReason.UNEXPECTED)
-        if tokens.id_token is not None:
-            return tokens.with_claims(self.verify_id_token(tokens.id_token, None))
-        return self._with_access_token_subject(tokens)
+        try:
+            if tokens.id_token is not None:
+                return tokens.with_claims(self._verify_id_token(tokens.id_token, None))
+            return self._with_access_token_subject(tokens)
+        except KeysUnavailableError as error:
+            error.tokens = tokens
+            raise
+
+    def _prepare_keys(self) -> None:
+        """Before a grant: fetches the keys when there are none or they are older than ``keys_max_age``. A failure
+        keeps the last good keys; with none at all, nothing is sent and the refresh token is not spent."""
+        keys = self._core.keys
+        if self._core.metadata.jwks_uri is None or not keys.needs_fetch():
+            return
+        self._fetch_keys()
+        failure = keys.failure
+        if not keys.has_keys and failure is not None:
+            raise KeysUnavailableError(str(failure)) from failure
+
+    def _fetch_keys(self) -> None:
+        try:
+            self._core.keys.store(self._get(self._core.jwks()))
+        except KEY_FETCH_FAILURES as error:
+            self._core.keys.failed(error)
 
     def _with_access_token_subject(self, tokens: Tokens) -> Tokens:
         """The tokens with the ``sub`` of their access token when it is a JWT, verified as an Organization token of
@@ -173,13 +220,21 @@ class Client:
         return verify_access_token(access_token, alg, key, expected, session, organization)
 
     def _key(self, token: Secret, algorithms: tuple[str, ...]) -> tuple[str, Any]:
+        """The key of a token: one the set holds whatever its age; for an unknown ``kid``, a new fetch unless one was
+        tried within the cooldown. A fetch that failed is :class:`KeysUnavailableError`, else the key is unknown."""
         alg, kid = read_header(token, algorithms)
-        key, may_fetch = self._core.keys.lookup(kid, alg)
+        keys = self._core.keys
+        key = keys.find(kid, alg)
+        if key is None and self._core.metadata.jwks_uri is not None:
+            if keys.may_refetch():
+                self._fetch_keys()
+                key = keys.find(kid, alg)
+            failure = keys.failure
+            if key is None and failure is not None:
+                raise KeysUnavailableError(str(failure)) from failure
+
         if key is None:
-            if not may_fetch:
-                raise IdTokenError(IdTokenReason.UNKNOWN_KEY)
-            self._core.keys.store(self._get(self._core.jwks()))
-            key = self._core.keys.select_fetched(kid, alg)
+            raise IdTokenError(IdTokenReason.UNKNOWN_KEY)
         return alg, key
 
     def _send(self, request: Request) -> httpx.Response:

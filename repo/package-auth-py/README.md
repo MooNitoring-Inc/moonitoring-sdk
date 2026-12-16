@@ -127,6 +127,19 @@ configured issuer, and no discovery call is made. It must also announce
 `authorization_response_iss_parameter_supported`, so that every callback's `iss` is checked. The client never follows
 a redirect, whatever `http_client` it is given.
 
+## When the keys cannot be fetched
+
+The client keeps the issuer's last good keys. **Before a sign-in's code exchange, a refresh or a switch it fetches
+them again when they are older than `keys_max_age`** (600 seconds by default); if that fetch fails, it keeps the old
+ones, and a token signed with one of them still verifies. With no keys at all, nothing is sent and the refresh token
+is not spent. A token signed with a key the client does not hold makes it fetch again, at most once every 30 seconds.
+
+Every failure of a key fetch (unreachable, a timeout, a status such as 429, 503 or a proxy's 401, a body that is not a
+key set) is a `KeysUnavailableError`, with the cause chained. When it happens after the issuer answered the grant,
+**`error.tokens` carries the new tokens, already rotated and not verified: keep at least their refresh token**,
+because the one sent is spent. A web app's server does it with
+`session = session.keep_rotated_refresh_token(error.tokens)`, answers 503, and renews again at the next request.
+
 ## Typed refusals
 
 Every refusal of the token and revocation endpoints is an `OAuthError`: `error` as received, `kind` normalized
@@ -140,14 +153,14 @@ error's message names only the code and the refusal.
 
 | | |
 | --- | --- |
-| `ClientConfig` | `client_id`, `client_secret`, `redirect_uri`, `scopes` (`openid profile email`), `environment` (`PRODUCTION`), `issuer`, `timeout`, `clock_skew`, `headers`, `header_source`, `act_as_endpoint` |
+| `ClientConfig` | `client_id`, `client_secret`, `redirect_uri`, `scopes` (`openid profile email`), `environment` (`PRODUCTION`), `issuer`, `timeout`, `clock_skew`, `headers`, `header_source`, `act_as_endpoint`, `keys_max_age` (600 seconds) |
 | `Client`, `AsyncClient` | `discover(config, http_client=None)`, `from_metadata(config, document, http_client=None)`, `authorization_request(options)`, `finish_sign_in(pending, callback)`, `refresh(refresh_token, params)`, `switch_organization(refresh_token, organization_id)`, `revoke(token, hint)`, `userinfo(access_token, subject)`, `verify_id_token(id_token, nonce)`, `metadata` |
 | `AuthorizationOptions` | `redirect_uri`, `scopes`, `prompt`, `login_hint`, `params`, `act_as_session` |
 | `CallbackParams` | `from_query(query)`, `from_url(url)`: a repeated parameter is refused |
 | `sign_in_with_browser`, `LoopbackListener` | the native flow (RFC 8252) |
-| `CookieSealer`, `WebSession`, `safe_return_to` | the web flow: AES-256-GCM sealed cookies, return paths of this site only; `WebSession.active_organization`, `act_as`, `app_data`, `with_app_data(data)`, `has_ended()`, `revocation()` |
+| `CookieSealer`, `WebSession`, `safe_return_to` | the web flow: AES-256-GCM sealed cookies, return paths of this site only; `WebSession.active_organization`, `act_as`, `app_data`, `with_app_data(data)`, `keep_rotated_refresh_token(tokens)`, `has_ended()`, `revocation()` |
 | `Tokens`, `IdTokenClaims`, `UserInfo`, `ActAs`, `Secret` | results; `Tokens.subject` names the person when something verified says it; `Secret` never shows its value in `repr` or `str` |
-| Errors | `MoonitoringAuthError` and its subclasses; `CallbackError.reason`, `IdTokenError.reason`, `ActAsError.reason` say why; `AccessTokenError` for an access token that is not a valid Organization token; `OAuthError.kind`, `TooManyRequestsError.retry_after` |
+| Errors | `MoonitoringAuthError` and its subclasses; `CallbackError.reason`, `IdTokenError.reason`, `ActAsError.reason` say why; `AccessTokenError` for an access token that is not a valid Organization token; `KeysUnavailableError.tokens`; `OAuthError.kind`, `TooManyRequestsError.retry_after` |
 
 **What is refused**: a wrong or missing `state` (compared in constant time), a repeated parameter, an `iss` of another
 issuer or a missing one when the issuer announces it (RFC 9207), an ID token with another `nonce` or none, another

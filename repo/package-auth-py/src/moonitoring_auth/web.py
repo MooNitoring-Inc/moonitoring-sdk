@@ -104,6 +104,12 @@ class WebSession:
             active_organization=tokens.active_organization,
         )
 
+    def keep_rotated_refresh_token(self, tokens: Tokens) -> WebSession:
+        """The same session keeping the new refresh token of a renewal whose keys could not be fetched
+        (:class:`~moonitoring_auth.KeysUnavailableError` ``.tokens``): the one sent is already spent. The access token
+        is marked to renew, so the next request renews and verifies again."""
+        return dataclasses.replace(self, refresh_token=tokens.refresh_token or self.refresh_token, expires_at=0.0)
+
     def with_app_data(self, data: Any) -> WebSession:
         """A copy of the session holding ``data``, which must be JSON (``None`` clears it). Keep it small: the sealed
         session must still fit in a cookie."""

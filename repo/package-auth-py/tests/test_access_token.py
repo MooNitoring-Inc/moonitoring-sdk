@@ -25,6 +25,7 @@ from moonitoring_auth import (
     IdTokenError,
     IdTokenReason,
     Issuer,
+    KeysUnavailableError,
     StatusError,
     Tokens,
     WebSession,
@@ -128,8 +129,10 @@ def test_a_sign_in_that_sent_a_nonce_still_needs_its_id_token(fake: Fake) -> Non
 def test_the_keys_failing_is_not_a_refused_token(fake: Fake) -> None:
     client = organization_only(fake)
     fake.access_token_case, fake.jwks_down = CASES[0], True
-    with pytest.raises(StatusError):
+    with pytest.raises(KeysUnavailableError) as refused:
         signed_in(fake, client)
+    assert isinstance(refused.value.__cause__, StatusError) and refused.value.tokens is None
+    assert fake.token_calls == 0
 
 
 @pytest.mark.parametrize(

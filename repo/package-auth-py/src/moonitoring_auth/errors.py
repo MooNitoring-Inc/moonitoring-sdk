@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import enum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .tokens import Tokens
 
 
 class MoonitoringAuthError(Exception):
@@ -164,6 +168,19 @@ class IdTokenError(MoonitoringAuthError):
     def __init__(self, reason: IdTokenReason) -> None:
         super().__init__(f"the ID token was refused: {reason.value}")
         self.reason = reason
+
+
+class KeysUnavailableError(MoonitoringAuthError):
+    """The issuer's keys could not be fetched, whatever the cause (unreachable, a timeout, a status such as 429, 503 or
+    a proxy's 401, a body that is not a key set); the cause is chained.
+
+    ``tokens`` are the new tokens when the grant was already answered: rotated and **not verified**. Keep at least
+    their refresh token (the one sent is spent), for example with ``WebSession.keep_rotated_refresh_token``, and renew
+    again later. ``None`` when nothing was sent."""
+
+    def __init__(self, detail: str, tokens: Tokens | None = None) -> None:
+        super().__init__(f"the issuer's keys could not be fetched: {detail}")
+        self.tokens = tokens
 
 
 class AccessTokenError(MoonitoringAuthError):

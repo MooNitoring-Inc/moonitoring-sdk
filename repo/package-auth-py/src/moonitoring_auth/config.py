@@ -31,6 +31,9 @@ class ClientConfig:
     headers are added after ``headers`` and win over one of the same name. It is how an app sends a credential it
     renews, such as ``Proxy-Authorization``. What it raises reaches the caller unchanged.
 
+    ``keys_max_age`` is how long, in seconds, the issuer's keys are used before they are fetched again ahead of a
+    grant; a key the client holds still verifies after that when the keys endpoint fails.
+
     ``act_as_endpoint`` is the Console's ``/act-as/authorize`` address, for a first-party web app that can be
     launched for Log in as: https, or http on a loopback address for a loopback issuer.
     """
@@ -46,6 +49,7 @@ class ClientConfig:
     headers: tuple[tuple[str, Secret], ...] = ()
     header_source: HeaderSource | None = None
     act_as_endpoint: str | None = None
+    keys_max_age: float = 600.0
 
     @property
     def resolved_issuer(self) -> Issuer:

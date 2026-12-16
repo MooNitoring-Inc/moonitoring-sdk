@@ -11,7 +11,7 @@ from typing import Any
 
 import jwt
 
-from .errors import IdTokenError, IdTokenReason
+from .errors import IdTokenError, IdTokenReason, InvalidResponseError
 from .secret import Secret
 from .tokens import IdTokenClaims
 
@@ -20,10 +20,8 @@ DEFAULT_ALGORITHMS = ("ES256", "RS256", "EdDSA")
 _ASYMMETRIC = frozenset({"ES256", "ES384", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "EdDSA"})
 _FAMILY = {"EC": ("ES256", "ES384"), "RSA": ("RS256", "RS384", "RS512", "PS256", "PS384", "PS512"), "OKP": ("EdDSA",)}
 
-#: How long the keys are used before they are fetched again.
-FRESH_FOR = 600.0
-#: The shortest time between two fetches caused by an unknown key.
-MIN_REFETCH = 30.0
+#: The shortest time between two fetches of the keys caused by an unknown key.
+REFETCH_COOLDOWN = 30.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -55,36 +53,59 @@ def read_header(token: Secret, announced: tuple[str, ...]) -> tuple[str, str | N
 
 
 class JwksCache:
-    """The issuer's public keys, kept for :data:`FRESH_FOR` seconds. Safe to share between threads."""
+    """The issuer's keys: the last good key set and when it was fetched, and the last fetch attempt and its failure.
+    A key the set holds is used whatever the set's age. Safe to share between threads."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_age: float) -> None:
+        self._max_age = max_age
         self._keys: list[dict[str, Any]] | None = None
-        self._at = 0.0
+        self._fetched_at = 0.0
+        self._attempted_at: float | None = None
+        self._failure: Exception | None = None
         self._lock = threading.Lock()
 
-    def lookup(self, kid: str | None, alg: str) -> tuple[Any | None, bool]:
-        """The key for ``kid`` and ``alg`` from the cache, and whether a fetch may be tried when there is none."""
+    @property
+    def has_keys(self) -> bool:
         with self._lock:
-            keys, age = self._keys, time.monotonic() - self._at
-        if keys is None or age >= FRESH_FOR:
-            return None, True
-        return select(keys, kid, alg), age >= MIN_REFETCH
+            return self._keys is not None
+
+    @property
+    def failure(self) -> Exception | None:
+        """Why the last fetch failed; ``None`` when it succeeded, or none was tried."""
+        with self._lock:
+            return self._failure
+
+    def needs_fetch(self) -> bool:
+        """Whether there is no key set, or it is older than the maximum age: time to fetch it before a grant."""
+        with self._lock:
+            return self._keys is None or time.monotonic() - self._fetched_at >= self._max_age
+
+    def may_refetch(self) -> bool:
+        """Whether an unknown key may cause a fetch: the last attempt is older than :data:`REFETCH_COOLDOWN`."""
+        with self._lock:
+            return self._attempted_at is None or time.monotonic() - self._attempted_at >= REFETCH_COOLDOWN
 
     def store(self, document: Any) -> None:
+        """Replaces the key set with a fetched one; refused when the answer is not a key set."""
         keys = document.get("keys") if isinstance(document, dict) else None
         if not isinstance(keys, list):
-            raise IdTokenError(IdTokenReason.UNKNOWN_KEY)
+            raise InvalidResponseError("jwks", "the answer is not a key set")
         with self._lock:
             self._keys = [key for key in keys if isinstance(key, dict)]
-            self._at = time.monotonic()
+            self._fetched_at = self._attempted_at = time.monotonic()
+            self._failure = None
 
-    def select_fetched(self, kid: str | None, alg: str) -> Any:
+    def failed(self, error: Exception) -> None:
+        """Records a fetch that failed; the last good key set stays."""
+        with self._lock:
+            self._attempted_at = time.monotonic()
+            self._failure = error
+
+    def find(self, kid: str | None, alg: str) -> Any | None:
+        """The key of ``kid`` that fits ``alg`` in the set, whatever its age."""
         with self._lock:
             keys = self._keys or []
-        key = select(keys, kid, alg)
-        if key is None:
-            raise IdTokenError(IdTokenReason.UNKNOWN_KEY)
-        return key
+        return select(keys, kid, alg)
 
 
 def select(keys: list[dict[str, Any]], kid: str | None, alg: str) -> Any | None:

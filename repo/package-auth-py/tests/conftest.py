@@ -22,6 +22,8 @@ TESTDATA = Path(__file__).resolve().parents[3] / "testdata"
 ISSUER_KEY = (TESTDATA / "issuer-es256.pem").read_text()
 OTHER_KEY = (TESTDATA / "other-es256.pem").read_text()
 ISSUER_JWK = json.loads((TESTDATA / "issuer-es256.jwk.json").read_text())
+#: The key the issuer rotates to: published by the keys endpoint only when it answers ``ok``.
+NEW_JWK = {**json.loads((TESTDATA / "other-es256.jwk.json").read_text()), "kid": "new-key"}
 
 ISSUER = "https://id.example"
 CLIENT_ID = "test-app"
@@ -57,6 +59,11 @@ class Fake:
     # A case of ``act_as_cases``: the token and ``active_organization`` of the Log in as answer.
     act_as_case: dict[str, Any] | None = None
     jwks_down: bool = False
+    # The keys endpoint (testdata/key-cache.json): ``ok``, ``ok_old``, ``503``, ``429``, ``401``, ``timeout`` or
+    # ``unreachable``; and the key the tokens are signed with, ``issuer-key`` or ``new-key``.
+    keys_endpoint: str = "ok_old"
+    keys_calls: int = 0
+    token_key: str = "issuer-key"
     refuse_switch: bool = False
     retry_after: str | None = None
     canned: tuple[int, dict[str, str], bytes] | None = None
@@ -113,10 +120,8 @@ class Fake:
             return httpx.Response(200, json=self.metadata()) if self.openid_document else httpx.Response(404)
         if path == "/.well-known/oauth-authorization-server":
             return httpx.Response(200, json=self.metadata())
-        if path == "/jwks" and self.jwks_down:
-            return httpx.Response(503)
         if path == "/jwks":
-            return httpx.Response(200, json={"keys": [ISSUER_JWK]})
+            return self.keys(request)
         if path == "/token" and self.redirect_token:
             return httpx.Response(302, headers={"location": f"{ISSUER}/elsewhere"})
         if path == "/elsewhere":
@@ -136,6 +141,23 @@ class Fake:
             self.hints.append(form.get("token_type_hint", ""))
             return httpx.Response(200)
         return httpx.Response(404)
+
+    def keys(self, request: httpx.Request) -> httpx.Response:
+        self.keys_calls += 1
+        mode = "503" if self.jwks_down else self.keys_endpoint
+        if mode == "timeout":
+            raise httpx.ReadTimeout("the keys endpoint did not answer", request=request)
+        if mode == "unreachable":
+            raise httpx.ConnectError("the keys endpoint cannot be reached", request=request)
+        if mode == "401":
+            return httpx.Response(401, json={"error": "invalid_client"})
+        if mode in {"503", "429"}:
+            return httpx.Response(int(mode), headers={"retry-after": "5"})
+        return httpx.Response(200, json={"keys": [ISSUER_JWK, NEW_JWK] if mode == "ok" else [ISSUER_JWK]})
+
+    def signer(self) -> tuple[str, str]:
+        """The key the tokens are signed with, and its ``kid``."""
+        return (OTHER_KEY, "new-key") if self.token_key == "new-key" else (ISSUER_KEY, "issuer-key")
 
     def metadata(self) -> dict[str, Any]:
         return {
@@ -210,7 +232,7 @@ class Fake:
             answer["id_token"] = id_token
         if self.access_token_case is not None:
             answer.pop("id_token", None)
-            answer["access_token"] = fixture_access_token(self.access_token_case)
+            answer["access_token"] = fixture_access_token(self.access_token_case, signer=self.signer())
             answer["active_organization"] = self.access_token_case["active_organization"]
         if answer["active_organization"] is None:
             del answer["active_organization"]
@@ -310,13 +332,16 @@ class Fake:
             header = base64.urlsafe_b64encode(b'{"alg":"none"}').rstrip(b"=").decode()
             body = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
             return f"{header}.{body}."
-        return jwt.encode(claims, ISSUER_KEY, algorithm="ES256", headers={"kid": "issuer-key"})
+        key, kid = self.signer()
+        return jwt.encode(claims, key, algorithm="ES256", headers={"kid": kid})
 
 
 ACCESS_TOKENS: dict[str, Any] = json.loads((TESTDATA / "access-tokens.json").read_text(encoding="utf-8"))
 
 
-def fixture_access_token(case: dict[str, Any], session: str | None = None) -> str:
+def fixture_access_token(
+    case: dict[str, Any], session: str | None = None, signer: tuple[str, str] = (ISSUER_KEY, "issuer-key")
+) -> str:
     """The access token of a case of testdata/access-tokens.json, as its description says to build it."""
     if "opaque" in case:
         opaque: str = case["opaque"]
@@ -339,8 +364,8 @@ def fixture_access_token(case: dict[str, Any], session: str | None = None) -> st
     merged = {**ACCESS_TOKENS["base"], **case["claims"]}
     # A member set to null is left out; one set to "$null" is written as JSON null.
     claims = {name: value(raw) for name, raw in merged.items() if raw is not None}
-    key = OTHER_KEY if case.get("signed_by") == "other" else ISSUER_KEY
-    return jwt.encode(claims, key, algorithm="ES256", headers={"kid": "issuer-key"})
+    key, kid = (OTHER_KEY, "issuer-key") if case.get("signed_by") == "other" else signer
+    return jwt.encode(claims, key, algorithm="ES256", headers={"kid": kid})
 
 
 def error(code: str) -> httpx.Response:

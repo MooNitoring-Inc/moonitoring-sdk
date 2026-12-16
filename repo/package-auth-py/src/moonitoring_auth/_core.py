@@ -31,6 +31,8 @@ from .errors import (
     IdTokenError,
     IdTokenReason,
     InvalidResponseError,
+    OAuthError,
+    StatusError,
     UnreachableError,
 )
 from .id_token import Expected, JwksCache
@@ -42,6 +44,8 @@ from .tokens import Tokens
 #: The largest answer read from the issuer.
 MAX_BODY_BYTES = 256 * 1024
 USER_AGENT = "moonitoring-auth-python/0.2.0"
+#: Every way a fetch of the keys fails: each is a key fetch that failed, never a refusal of the client.
+KEY_FETCH_FAILURES = (UnreachableError, StatusError, OAuthError, InvalidResponseError)
 _REFRESH_RESERVED = frozenset({"grant_type", "refresh_token", "client_id", "client_secret"})
 
 
@@ -71,6 +75,8 @@ def check_config(config: ClientConfig) -> None:
     for name, _ in config.headers:
         refuse_reserved_header(name)
     check_act_as_endpoint(config)
+    if not 0 <= config.keys_max_age < float("inf"):
+        raise ConfigurationError("keys_max_age must be a number of seconds, zero or more")
 
 
 def given_metadata(config: ClientConfig, document: object) -> ProviderMetadata:
@@ -121,7 +127,7 @@ class Core:
         check_config(config)
         self.config = config
         self.metadata = metadata
-        self.keys = JwksCache()
+        self.keys = JwksCache(config.keys_max_age)
 
     def authorization_request(self, options: AuthorizationOptions) -> AuthorizationRequest:
         session = options.act_as_session
