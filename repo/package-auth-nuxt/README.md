@@ -58,6 +58,17 @@ export default defineEventHandler(async (event) => {
 `getMoonitoringSession(event)` gives `{ user, activeOrganization, actAs }`, or `null` when nobody is signed in;
 `getMoonitoringUser(event)` the person alone.
 
+**The app may keep a small value of its own in the sealed session**: `setMoonitoringAppData(event, data)` (JSON;
+`null` clears it; 401 when nobody is signed in) and `getMoonitoringAppData(event)` (`null` when there is none). It is
+kept across renewals, cleared by a new sign-in and by sign-out, and never sent to the page. A value that would make
+the cookie too large for a browser is refused.
+
+## Organization access only
+
+**`scopes: []` asks for Organization access only**: no `scope`, no `nonce`, no ID token. The session's `user` is
+then `{ sub }` from the access token, verified as this issuer's Organization token; a sign-in that gives no subject is
+refused (400). A renewal about another person ends the session.
+
 ## Routes
 
 | Route | |
@@ -116,6 +127,14 @@ export default defineNitroPlugin(() => {
 **`metadata` in the runtime config gives the issuer's metadata instead of discovering it**, for a server that reaches
 the issuer at an address of its own: it is checked like a discovered document, must announce
 `authorization_response_iss_parameter_supported: true`, and no discovery call is made.
+
+## A dev issuer in Docker
+
+**Plain http is allowed only on this computer** (`127.0.0.1`, `::1`, `localhost`). For a dev issuer in Docker or on
+another machine, run a relay on `127.0.0.1` where the app runs, such as `socat
+TCP-LISTEN:8100,fork,reuseaddr,bind=127.0.0.1 TCP:host.docker.internal:8100` in the app container's network
+namespace, and set `issuer: 'http://127.0.0.1:8100'`, which must be the `iss` the dev issuer writes. Or give its
+`metadata`, whose endpoints must then be on the loopback too.
 
 ## Layout
 

@@ -40,7 +40,8 @@ export interface MoonitoringAuth {
   metadata(): Promise<ProviderMetadata>
   authorizationRequest(options?: { prompt?: string, loginHint?: string, params?: Record<string, string>, actAs?: string }): Promise<{ url: string, pending: PendingAuthorization }>
   finishSignIn(pending: PendingAuthorization, query: URLSearchParams): Promise<Tokens>
-  refresh(refreshToken: string): Promise<Tokens>
+  /** A renewal; with `subject`, tokens about anyone else are refused (`subject_mismatch`). */
+  refresh(refreshToken: string, subject?: string): Promise<Tokens>
   switchOrganization(refreshToken: string, organizationId: string, subject?: string): Promise<Tokens>
   revoke(token: string, hint?: 'refresh_token' | 'access_token'): Promise<void>
   userinfo(accessToken: string, subject?: string): Promise<Record<string, unknown>>
@@ -66,7 +67,7 @@ export function createMoonitoringAuth(config: AuthConfig, fetcher?: Fetch): Moon
     metadata: () => client.discover(),
     authorizationRequest: options => client.createAuthorizationRequest(options),
     finishSignIn: (pending, query) => client.handleCallback(pending, query),
-    refresh: refreshToken => client.refresh(refreshToken),
+    refresh: (refreshToken, subject) => client.refresh(refreshToken, { expectedSubject: subject }),
     switchOrganization: (refreshToken, organizationId, subject) =>
       client.switchOrganization(refreshToken, organizationId, { expectedSubject: subject }),
     revoke: (token, hint) => client.revoke(token, hint),

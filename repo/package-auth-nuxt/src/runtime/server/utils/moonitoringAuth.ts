@@ -54,3 +54,16 @@ export function getMoonitoringUser(event: H3Event): Promise<MoonitoringUser | nu
 export function getMoonitoringSession(event: H3Event): Promise<MoonitoringSession | null> {
   return useMoonitoringAuth(event).getSession(event)
 }
+
+/** The app's own data in the sealed session (JSON), or `null` when there is none or nobody is signed in. */
+export function getMoonitoringAppData(event: H3Event): Promise<unknown | null> {
+  return useMoonitoringAuth(event).appData(event)
+}
+
+/**
+ * Keeps a small JSON value of the app's in the sealed session, kept across renewals and cleared by a new sign-in and
+ * by sign-out; never sent to the page. `null` clears it. Answers 401 when nobody is signed in.
+ */
+export function setMoonitoringAppData(event: H3Event, data: unknown): Promise<void> {
+  return useMoonitoringAuth(event).setAppData(event, data)
+}
