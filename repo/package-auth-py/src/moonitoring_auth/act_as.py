@@ -56,7 +56,7 @@ def verify_access_token(
         raise ActAsError(ActAsReason.INVALID_TOKEN) from error
     act = claims.get("act")
     actor = act.get("sub") if isinstance(act, dict) else None
-    if claims.get("sid") != session or not isinstance(actor, str) or not actor:
+    if not isinstance(claims.get("sid"), str) or claims["sid"] != session or not isinstance(actor, str) or not actor:
         raise ActAsError(ActAsReason.INVALID_TOKEN)
     # The library has already read ``exp`` as a number.
     return ActAs(session=session, subject=claims["sub"], actor=actor, ends_at=int(claims["exp"]))

@@ -47,7 +47,9 @@ class WebSession:
 
     ``active_organization`` is the Organization it works in. ``act_as`` is set for a Log in as session: a staff member
     acting as ``subject`` until ``act_as.ends_at``, with no refresh token, never renewed. ``app_data`` is the app's own
-    small JSON value, kept in the sealed session and across renewals; set it with :meth:`with_app_data`."""
+    small JSON value, kept in the sealed session and across renewals; set it with :meth:`with_app_data`.
+    ``subject_from_access_token`` says the person was named by the access token (no ID token, not Log in as): a
+    renewal must then name the same person again."""
 
     access_token: Secret
     refresh_token: Secret | None
@@ -58,6 +60,7 @@ class WebSession:
     active_organization: str | None = None
     act_as: ActAs | None = None
     app_data: Any = None
+    subject_from_access_token: bool = False
 
     @classmethod
     def from_sign_in(cls, tokens: Tokens) -> WebSession:
@@ -80,13 +83,17 @@ class WebSession:
             claims.name if claims else None,
             claims.email if claims else None,
             tokens.active_organization,
+            subject_from_access_token=claims is None,
         )
 
     def refreshed(self, tokens: Tokens) -> WebSession:
         """The same person with the tokens of a refresh or an Organization switch; refused when its ID token names
-        another person, and for a Log in as session, which is never renewed. ``app_data`` is kept."""
+        another person (or names nobody, when the access token named the person), and for a Log in as session, which
+        is never renewed. ``app_data`` is kept."""
         if self.act_as is not None:
             raise ActAsError(ActAsReason.ENDED)
+        if tokens.subject is None and self.subject_from_access_token:
+            raise IdTokenError(IdTokenReason.SUBJECT_MISMATCH)
         if tokens.subject is not None and tokens.subject != self.subject:
             raise IdTokenError(IdTokenReason.SUBJECT_MISMATCH)
         return dataclasses.replace(
@@ -191,6 +198,7 @@ class CookieSealer:
                 "active_organization": session.active_organization,
                 "act_as": _act_as_member(session.act_as),
                 "app_data": session.app_data,
+                "subject_from_access_token": session.subject_from_access_token,
             },
             _SESSION,
         )
@@ -201,7 +209,10 @@ class CookieSealer:
             return None
         try:
             refresh, organization = opened.get("refresh_token"), opened.get("active_organization")
-            if organization is not None and not isinstance(organization, str):
+            from_access_token = opened.get("subject_from_access_token", False)
+            if (organization is not None and not isinstance(organization, str)) or not isinstance(
+                from_access_token, bool
+            ):
                 return None
             return WebSession(
                 Secret(opened["access_token"]),
@@ -213,6 +224,7 @@ class CookieSealer:
                 organization,
                 _act_as_of(opened.get("act_as"), opened["subject"]),
                 opened.get("app_data"),
+                from_access_token,
             )
         except (KeyError, TypeError, ValueError):
             return None

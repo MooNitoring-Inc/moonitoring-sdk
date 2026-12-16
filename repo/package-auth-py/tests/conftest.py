@@ -54,6 +54,8 @@ class Fake:
     organization: str | None = ORGANIZATION
     # A case of testdata/access-tokens.json: the access token of every answer, with no ID token.
     access_token_case: dict[str, Any] | None = None
+    # A case of ``act_as_cases``: the token and ``active_organization`` of the Log in as answer.
+    act_as_case: dict[str, Any] | None = None
     jwks_down: bool = False
     refuse_switch: bool = False
     retry_after: str | None = None
@@ -226,6 +228,11 @@ class Fake:
             **({} if self.organization is None else {"active_organization": self.organization}),
             "act_as": {"session": OTHER_ORGANIZATION if mode == "other_session" else session, "ends_at": "later"},
         }
+        if self.act_as_case is not None:
+            answer["access_token"] = fixture_access_token(self.act_as_case, session)
+            answer.pop("active_organization", None)
+            if self.act_as_case["active_organization"] is not None:
+                answer["active_organization"] = self.act_as_case["active_organization"]
         if mode == "no_act_as":
             del answer["act_as"]
         return httpx.Response(200, json=answer)
@@ -309,7 +316,7 @@ class Fake:
 ACCESS_TOKENS: dict[str, Any] = json.loads((TESTDATA / "access-tokens.json").read_text(encoding="utf-8"))
 
 
-def fixture_access_token(case: dict[str, Any]) -> str:
+def fixture_access_token(case: dict[str, Any], session: str | None = None) -> str:
     """The access token of a case of testdata/access-tokens.json, as its description says to build it."""
     if "opaque" in case:
         opaque: str = case["opaque"]
@@ -321,11 +328,16 @@ def fixture_access_token(case: dict[str, Any]) -> str:
             return ISSUER
         if raw == "$client_id":
             return CLIENT_ID
+        if raw == "$session":
+            return session
+        if raw == "$null":
+            return None
         if isinstance(raw, str) and raw.startswith("$now"):
             return now + int(raw[4:] or 0)
         return raw
 
     merged = {**ACCESS_TOKENS["base"], **case["claims"]}
+    # A member set to null is left out; one set to "$null" is written as JSON null.
     claims = {name: value(raw) for name, raw in merged.items() if raw is not None}
     key = OTHER_KEY if case.get("signed_by") == "other" else ISSUER_KEY
     return jwt.encode(claims, key, algorithm="ES256", headers={"kid": "issuer-key"})

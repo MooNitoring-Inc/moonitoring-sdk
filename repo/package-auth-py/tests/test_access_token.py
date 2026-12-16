@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
-from conftest import ACCESS_TOKENS, ORGANIZATION, SESSION, SUBJECT, Fake
+from conftest import ACCESS_TOKENS, ORGANIZATION, OTHER_ORGANIZATION, SESSION, SUBJECT, Fake
 from moonitoring_auth import (
     AccessTokenError,
     ActAsError,
@@ -31,7 +31,9 @@ from moonitoring_auth import (
 )
 
 CASES: list[dict[str, Any]] = ACCESS_TOKENS["cases"]
+ACT_AS_CASES: list[dict[str, Any]] = ACCESS_TOKENS["act_as_cases"]
 IDS = [case["name"] for case in CASES]
+OPAQUE = next(case for case in CASES if case["expect"] == "unverified")
 
 
 def organization_only(fake: Fake) -> Client:
@@ -70,16 +72,37 @@ def test_the_code_exchange_reads_every_shared_access_token(fake: Fake, case: dic
 
 
 @pytest.mark.parametrize("case", CASES, ids=IDS)
-def test_a_refresh_reads_every_shared_access_token(fake: Fake, case: dict[str, Any]) -> None:
-    client = fake.client()
+@pytest.mark.parametrize("renewal", ["refresh", "switch"])
+def test_a_renewal_reads_every_shared_access_token(fake: Fake, case: dict[str, Any], renewal: str) -> None:
+    client = organization_only(fake)
+    fake.access_token_case = CASES[0]
     tokens = signed_in(fake, client)
     refresh_token = tokens.refresh_token
     assert refresh_token is not None and tokens.subject == SUBJECT
     fake.access_token_case = case
-    check(case, lambda: client.refresh(refresh_token))
+    if renewal == "refresh":
+        check(case, lambda: client.refresh(refresh_token))
+    else:
+        check(case, lambda: client.switch_organization(refresh_token, OTHER_ORGANIZATION))
 
 
-@pytest.mark.parametrize("case", CASES[:1] + CASES[3:4] + CASES[-1:], ids=[IDS[0], IDS[3], IDS[-1]])
+@pytest.mark.parametrize("case", ACT_AS_CASES, ids=[case["name"] for case in ACT_AS_CASES])
+def test_a_log_in_as_sign_in_reads_every_shared_session_token(fake: Fake, case: dict[str, Any]) -> None:
+    client = fake.client(act_as_endpoint="https://console.example/act-as/authorize")
+    fake.act_as_case = case
+    request = client.authorization_request(AuthorizationOptions(act_as_session=SESSION))
+    callback = CallbackParams.from_query(fake.authorize_act_as(request.url))
+    if case["expect"] == "invalid":
+        with pytest.raises(ActAsError) as refused:
+            client.finish_sign_in(request.pending, callback)
+        assert refused.value.reason is ActAsReason.INVALID_TOKEN
+        return
+    tokens = client.finish_sign_in(request.pending, callback)
+    assert tokens.act_as is not None and tokens.act_as.actor == case["actor"]
+    assert tokens.subject == SUBJECT and tokens.active_organization == case["active_organization"]
+
+
+@pytest.mark.parametrize("case", [CASES[0], CASES[3], OPAQUE], ids=[IDS[0], IDS[3], OPAQUE["name"]])
 async def test_the_async_client_reads_the_shared_access_tokens(fake: Fake, case: dict[str, Any]) -> None:
     http = httpx.AsyncClient(transport=fake.transport())
     async with await AsyncClient.discover(fake.config(scopes=()), http_client=http) as client:
@@ -148,7 +171,7 @@ def test_a_web_session_from_the_access_token_and_its_renewal(fake: Fake) -> None
 
 def test_a_sign_in_with_nothing_verified_makes_no_session(fake: Fake) -> None:
     client = organization_only(fake)
-    fake.access_token_case = CASES[-1]
+    fake.access_token_case = OPAQUE
     tokens = signed_in(fake, client)
     assert tokens.subject is None
     with pytest.raises(IdTokenError) as refused:
@@ -187,3 +210,26 @@ def test_a_dev_issuer_is_reached_on_the_loopback_only() -> None:
         Client.from_metadata(ClientConfig("app", issuer=Issuer("http://127.0.0.1:8100")), document)
     with pytest.raises(ConfigurationError):
         Issuer("http://host.docker.internal:8100")
+
+
+def test_a_renewal_that_names_nobody_is_refused_when_the_access_token_named_the_person(fake: Fake) -> None:
+    client = organization_only(fake)
+    sealer = CookieSealer(bytes(range(32)))
+    fake.access_token_case = CASES[0]
+    session = WebSession.from_sign_in(signed_in(fake, client))
+    assert session.subject_from_access_token
+    restored = sealer.open_session(sealer.seal_session(session))
+    assert restored is not None and restored.subject_from_access_token and restored.refresh_token is not None
+    fake.access_token_case = OPAQUE
+    with pytest.raises(IdTokenError) as refused:
+        restored.refreshed(client.refresh(restored.refresh_token))
+    assert refused.value.reason is IdTokenReason.SUBJECT_MISMATCH
+
+
+def test_a_renewal_that_names_nobody_is_kept_when_the_id_token_named_the_person(fake: Fake) -> None:
+    client = fake.client()
+    session = WebSession.from_sign_in(signed_in(fake, client))
+    assert not session.subject_from_access_token and session.refresh_token is not None
+    fake.access_token_case = OPAQUE
+    renewed = session.refreshed(client.refresh(session.refresh_token))
+    assert renewed.subject == SUBJECT and not renewed.subject_from_access_token

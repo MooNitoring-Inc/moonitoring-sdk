@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 
 from ._core import Core, Request, base_headers, check_config, given_metadata, read_json, unreachable, with_source
-from .access_token import is_jwt, verify_organization_token
+from .access_token import is_jwt, verify_person_token
 from .act_as import verify_access_token
 from .authorization import AuthorizationOptions, AuthorizationRequest, CallbackParams, PendingAuthorization
 from .config import ClientConfig, HeaderSource
@@ -161,8 +161,8 @@ class Client:
             alg, key = self._key(tokens.access_token, expected.algorithms)
         except IdTokenError as error:
             raise AccessTokenError() from error
-        claims = verify_organization_token(tokens.access_token, alg, key, expected, tokens.active_organization)
-        return tokens.with_access_token_subject(claims["sub"])
+        subject = verify_person_token(tokens.access_token, alg, key, expected, tokens.active_organization)
+        return tokens.with_access_token_subject(subject)
 
     def _verify_act_as(self, access_token: Secret, session: str, organization: str | None) -> ActAs:
         expected = self._core.expected(None)
