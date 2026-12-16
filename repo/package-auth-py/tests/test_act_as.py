@@ -205,7 +205,7 @@ def test_a_log_in_as_web_session_ends_and_is_never_renewed(fake: Fake) -> None:
     assert fake.revoked == [tokens.access_token.expose()] and fake.hints == ["access_token"]
 
 
-def test_cookies_sealed_before_these_members_still_open(fake: Fake) -> None:
+def test_a_session_that_does_not_say_where_its_person_came_from_does_not_open(fake: Fake) -> None:
     def seal_like_before(value: dict[str, Any], purpose: bytes) -> str:
         nonce = os.urandom(12)
         sealed = AESGCM(KEY).encrypt(nonce, json.dumps(value).encode(), purpose)
@@ -220,6 +220,8 @@ def test_cookies_sealed_before_these_members_still_open(fake: Fake) -> None:
         "name": "A Person",
         "email": None,
     }
+    assert sealer.open_session(seal_like_before(old_session, b"moonitoring-auth-session-v1")) is None
+    old_session["subject_from_access_token"] = False
     opened = sealer.open_session(seal_like_before(old_session, b"moonitoring-auth-session-v1"))
     assert opened is not None and opened.subject == SUBJECT
     assert opened.active_organization is None and opened.act_as is None and opened.app_data is None

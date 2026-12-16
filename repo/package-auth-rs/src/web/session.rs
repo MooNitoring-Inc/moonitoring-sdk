@@ -17,8 +17,8 @@ pub(super) struct SealedActAs {
     ends_at: u64,
 }
 
-/// The session as sealed. The members added after the first version are optional, so a cookie sealed before them
-/// still opens.
+/// The session as sealed. The optional members are values a session may not have; a session sealed in another shape
+/// does not open.
 #[derive(Serialize, Deserialize)]
 pub(super) struct SealedSession {
     access_token: String,
@@ -37,8 +37,8 @@ pub(super) struct SealedSession {
     act_as: Option<SealedActAs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     app_data: Option<Value>,
-    /// The person came from the access token, so every renewal must name them again.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Whether the person came from the access token, so that every renewal must name them again. Required: a
+    /// session sealed without it does not open, and the person signs in again.
     subject_from_access_token: bool,
 }
 

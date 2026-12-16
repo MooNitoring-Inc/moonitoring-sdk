@@ -209,7 +209,8 @@ class CookieSealer:
             return None
         try:
             refresh, organization = opened.get("refresh_token"), opened.get("active_organization")
-            from_access_token = opened.get("subject_from_access_token", False)
+            # Required: a session sealed without it does not open, and the person signs in again.
+            from_access_token = opened["subject_from_access_token"]
             if (organization is not None and not isinstance(organization, str)) or not isinstance(
                 from_access_token, bool
             ):

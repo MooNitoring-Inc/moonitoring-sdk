@@ -1,7 +1,7 @@
 /** The server routes of the module on a real h3 server, against the fake issuer. */
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { createApp, createRouter, eventHandler, readBody, toNodeListener, useSession } from 'h3'
+import { createApp, createRouter, eventHandler, getQuery, readBody, toNodeListener, useSession } from 'h3'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { combineHeaders } from '../src/runtime/server/lib/client'
 import { createAuthHandlers, type AuthHandlers, type HandlerConfig } from '../src/runtime/server/lib/handlers'
@@ -49,6 +49,7 @@ async function startApp(options: Partial<HandlerConfig> = {}) {
       const session = await useSession(event, { name: 'moonitoring-session', password: PASSWORD, cookie: { secure: false } })
       await session.update({
         accessToken: 'access-0', refreshToken: 'refresh-0', expiresAt: Math.floor(Date.now() / 1000) + 900, user: { sub: SUBJECT },
+        ...(getQuery(event).complete === undefined ? {} : { subjectFromAccessToken: false }),
       })
       return 'sealed'
     }))
@@ -333,10 +334,15 @@ describe('the active Organization', () => {
     })
   })
 
-  it('opens a session sealed before the Organization existed', async () => {
+  it('does not open a session that does not say where its person came from', async () => {
     expect(await (await browse('/test/old-session')).text()).toBe('sealed')
+    expect(await session()).toEqual(SIGNED_OUT)
+    expect(await (await browse('/api/session')).json()).toEqual({ session: null })
+  })
+
+  it('opens a session with only the members it must have', async () => {
+    expect(await (await browse('/test/old-session?complete')).text()).toBe('sealed')
     expect(await session()).toEqual({ user: { sub: SUBJECT }, activeOrganization: null, actAs: null })
-    expect(await (await browse('/api/session')).json()).toEqual({ session: { user: { sub: SUBJECT }, activeOrganization: null, actAs: null } })
   })
 })
 
@@ -706,8 +712,8 @@ describe('the app\'s data', () => {
     expect(await (await browse('/api/app-data')).json()).toEqual({ data: { a: 1 } })
   })
 
-  it('opens a session sealed before the app data existed', async () => {
-    await browse('/test/old-session')
+  it('has no app data in a session that never set it', async () => {
+    await browse('/test/old-session?complete')
     expect(await (await browse('/api/app-data')).json()).toEqual({ data: null })
   })
 })
@@ -722,12 +728,10 @@ describe('a renewal that names nobody', () => {
     expect((await session()).user).toMatchObject({ sub: SUBJECT })
   })
 
-  it('is accepted for a session sealed before the rule existed', async () => {
+  it('ends a session that does not say where its person came from, at a switch too', async () => {
     await browse('/test/old-session')
-    fake.knobs.idToken = 'none'
-    fake.knobs.accessToken = 'an-opaque-token'
-    // The old session's token expires in 900 s: switch, which renews at once.
-    expect((await switchTo(OTHER_ORGANIZATION)).status).toBe(200)
+    expect((await switchTo(OTHER_ORGANIZATION)).status).toBe(401)
+    expect(await session()).toEqual(SIGNED_OUT)
   })
 })
 

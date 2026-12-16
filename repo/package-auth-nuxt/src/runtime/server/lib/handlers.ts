@@ -35,9 +35,14 @@ interface SessionData {
   appData?: unknown
   /**
    * Whether the person came from the access token (no ID token at the sign-in): a renewal must then name them again.
-   * Absent in older cookies, which keep the older rule.
+   * Required in a signed-in session: one without it does not open, and the person signs in again.
    */
   subjectFromAccessToken?: boolean
+}
+
+/** Whether a signed-in session says where its person came from, which every session sealed by this module does. */
+function isComplete(data: SessionData): data is SessionData & { subjectFromAccessToken: boolean } {
+  return typeof data.subjectFromAccessToken === 'boolean'
 }
 
 /** The largest sealed session cookie: browsers keep cookies of up to 4096 bytes, name and attributes included. */
@@ -164,6 +169,11 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
     const session = await sessionOf(event)
     const data = session.data
     if (!data.accessToken || !data.user) return null
+    if (!isComplete(data)) {
+      // A session that does not say where its person came from does not open: the person signs in again.
+      await session.clear()
+      return null
+    }
     const now = Math.floor(Date.now() / 1000)
     if (data.actAs) {
       // A Log in as session is never renewed: past its end it is over.
@@ -180,7 +190,7 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
     }
     let tokens: Tokens
     try {
-      tokens = await auth.refresh(data.refreshToken, { expectedSubject: data.user.sub, requireSubject: data.subjectFromAccessToken === true })
+      tokens = await auth.refresh(data.refreshToken, { expectedSubject: data.user.sub, requireSubject: data.subjectFromAccessToken })
     }
     catch (error) {
       // A refused renewal (revoked, expired, reused, no longer admitted) ends the session; anything else is passed on.
@@ -280,6 +290,7 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
           actAs: { session: id, actor, endsAt },
           user: { sub: subject },
           activeOrganization: tokens.activeOrganization,
+          subjectFromAccessToken: false,
         })
         await ensureFits(event)
         await sendRedirect(event, safeReturnTo(returnTo), 302)
@@ -295,7 +306,7 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
         expiresAt: tokens.expiresAt,
         user: { sub: subject!, name: claims?.name, email: claims?.email, picture: claims?.picture },
         activeOrganization: tokens.activeOrganization,
-        subjectFromAccessToken: claims ? undefined : true,
+        subjectFromAccessToken: claims === undefined,
       })
       await ensureFits(event)
       await sendRedirect(event, safeReturnTo(returnTo), 302)
@@ -316,7 +327,10 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
       if (!sameOrigin(event)) throw createError({ statusCode: 403, statusMessage: 'A switch is accepted only from this site.' })
       const session = await sessionOf(event)
       const data = session.data
-      if (!data.accessToken || !data.user) throw createError({ statusCode: 401, statusMessage: 'Nobody is signed in.' })
+      if (!data.accessToken || !data.user || !isComplete(data)) {
+        await session.clear()
+        throw createError({ statusCode: 401, statusMessage: 'Nobody is signed in.' })
+      }
       if (data.actAs) throw createError({ statusCode: 409, statusMessage: 'A Log in as session keeps its Organization.' })
       const body = await readBody<{ organizationId?: unknown } | undefined>(event).catch(() => undefined)
       const organizationId = body?.organizationId
@@ -326,7 +340,7 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
       try {
         tokens = await auth.switchOrganization(data.refreshToken, organizationId, {
           expectedSubject: data.user.sub,
-          requireSubject: data.subjectFromAccessToken === true,
+          requireSubject: data.subjectFromAccessToken,
         })
       }
       catch (error) {

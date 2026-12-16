@@ -83,7 +83,7 @@ with a `configuration` error, rather than a cookie the browser would drop.
 | `GET /auth/session` | `{ user, activeOrganization, actAs }` for the pages: `sub`, `name`, `email`, `picture`, the Organization, `{ actor, endsAt }`; never a token |
 
 Cookies are `HttpOnly`, `SameSite=Lax`, `Secure` outside `nuxt dev`. A refused renewal (revoked, expired) ends the
-session. A cookie sealed by an earlier version still opens. **A new sign-in replaces the session this browser had**:
+session, and so does a cookie that does not say where its person came from: the person signs in again. **A new sign-in replaces the session this browser had**:
 its token is revoked first (the refresh token of a person's session, the access token of a Log in as one).
 
 ## Organizations

@@ -238,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn a_log_in_as_sign_in_keeps_its_session_and_an_older_session_still_opens() {
+    fn a_log_in_as_sign_in_keeps_its_session_and_a_session_of_another_shape_does_not_open() {
         let sealer = CookieSealer::new(&[7; 32]).unwrap();
         let session = "1b4e28ba-2fa1-41d2-883f-0016d3cca427";
         let sealed = sealer
@@ -247,16 +247,19 @@ mod tests {
         let (opened, _) = sealer.open_sign_in(&sealed).unwrap();
         assert_eq!(opened.act_as_session(), Some(session));
 
-        // A session sealed before the Organization and Log in as members existed.
-        let older = sealer
-            .seal(
-                &serde_json::json!({
-                    "access_token": "at", "refresh_token": "rt", "expires_at": 1, "subject": "person-1"
-                }),
-                SESSION,
-            )
+        // Without saying where its person came from, a session does not open: the person signs in again.
+        let without = serde_json::json!({
+            "access_token": "at", "refresh_token": "rt", "expires_at": 1, "subject": "person-1"
+        });
+        let sealed = sealer.seal(&without, SESSION).unwrap();
+        assert!(sealer.open_session(&sealed).is_none());
+
+        // With it, the optional members may be absent.
+        let mut minimal = without;
+        minimal["subject_from_access_token"] = false.into();
+        let opened = sealer
+            .open_session(&sealer.seal(&minimal, SESSION).unwrap())
             .unwrap();
-        let opened = sealer.open_session(&older).unwrap();
         assert_eq!(opened.subject(), "person-1");
         assert_eq!(opened.active_organization(), None);
         assert!(opened.act_as().is_none());
