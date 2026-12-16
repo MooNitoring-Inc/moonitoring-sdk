@@ -11,7 +11,9 @@ refresh, revocation, userinfo and the ID token verified against the issuer's JWK
 switch; apps that ask for Organization access only (no scope, no ID token: the person from the verified access
 token); Log in as for MooNitoring's first-party web apps, a person with no Organization included; the issuer's refusals as typed errors (shared cases in
 `testdata/`); headers made before every call, which may never set `Authorization`, `Host`, `Content-Length` or
-`Content-Type`; and metadata the app keeps itself, which must announce `iss`.
+`Content-Type`; and metadata the app keeps itself, which must announce `iss`. The issuer's keys are fetched before a grant when they are old, the last good keys are kept when a fetch
+fails, and a failed fetch after a grant carries the new tokens, which the app must keep (shared cases in
+`testdata/key-cache.json`).
 
 ### moonitoring-auth (Rust) 0.2.0
 
