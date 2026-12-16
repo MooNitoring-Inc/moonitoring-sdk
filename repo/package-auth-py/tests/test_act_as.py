@@ -222,7 +222,7 @@ def test_cookies_sealed_before_these_members_still_open(fake: Fake) -> None:
     }
     opened = sealer.open_session(seal_like_before(old_session, b"moonitoring-auth-session-v1"))
     assert opened is not None and opened.subject == SUBJECT
-    assert opened.active_organization is None and opened.act_as is None
+    assert opened.active_organization is None and opened.act_as is None and opened.app_data is None
     old_sign_in = {"state": "s", "nonce": "n", "verifier": "v", "redirect_uri": "https://app.example/cb"}
     old_sign_in |= {"return_to": "/herd", "started_at": int(time.time())}
     sign_in = sealer.open_sign_in(seal_like_before(old_sign_in, b"moonitoring-auth-sign-in-v1"))

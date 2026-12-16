@@ -80,7 +80,8 @@ def build_request(
     scopes: tuple[str, ...],
     options: AuthorizationOptions,
 ) -> AuthorizationRequest:
-    """PKCE ``S256``, a fresh ``state`` and, when the scopes include ``openid``, a fresh ``nonce``."""
+    """PKCE ``S256``, a fresh ``state`` and, when the scopes include ``openid``, a fresh ``nonce``. No scopes write no
+    ``scope``: an app that asks for Organization access only."""
     for name, _ in options.params:
         if name in _RESERVED:
             raise ConfigurationError(f"the parameter {name} is set by the client itself")
@@ -91,7 +92,11 @@ def build_request(
         ("response_type", "code"),
         ("client_id", client_id),
         ("redirect_uri", redirect_uri),
-        ("scope", " ".join(scopes)),
+    ]
+    scope = " ".join(name for name in scopes if name)
+    if scope:
+        params.append(("scope", scope))
+    params += [
         ("state", state.expose()),
         ("code_challenge", challenge_of(verifier.expose())),
         ("code_challenge_method", "S256"),

@@ -13,6 +13,7 @@ from .config import ClientConfig, HeaderSource
 from .environment import Environment, Issuer
 from .errors import (
     AccessDeniedError,
+    AccessTokenError,
     ActAsError,
     ActAsReason,
     BrowserError,
@@ -40,6 +41,7 @@ from .web import CookieSealer, WebSession, safe_return_to
 
 __all__ = [
     "AccessDeniedError",
+    "AccessTokenError",
     "ActAs",
     "ActAsError",
     "ActAsReason",
