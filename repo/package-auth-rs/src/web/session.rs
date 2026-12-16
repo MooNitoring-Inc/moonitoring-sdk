@@ -2,7 +2,9 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use zeroize::Zeroize;
 
 use crate::{ActAs, ActAsError, Error, IdTokenError, Secret, TokenTypeHint, Tokens};
@@ -15,8 +17,8 @@ pub(super) struct SealedActAs {
     ends_at: u64,
 }
 
-/// The session as sealed. The members added after the first version are optional, so a cookie sealed before them
-/// still opens.
+/// The session as sealed. The optional members are values a session may not have; a session sealed in another shape
+/// does not open.
 #[derive(Serialize, Deserialize)]
 pub(super) struct SealedSession {
     access_token: String,
@@ -33,6 +35,11 @@ pub(super) struct SealedSession {
     active_organization: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     act_as: Option<SealedActAs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app_data: Option<Value>,
+    /// Whether the person came from the access token, so that every renewal must name them again. Required: a
+    /// session sealed without it does not open, and the person signs in again.
+    subject_from_access_token: bool,
 }
 
 impl Drop for SealedSession {
@@ -55,29 +62,27 @@ pub struct WebSession {
     email: Option<String>,
     active_organization: Option<String>,
     act_as: Option<ActAs>,
+    app_data: Option<Value>,
+    subject_from_access_token: bool,
 }
 
 impl WebSession {
-    /// The session of a finished sign-in. A person's own tokens must carry a verified ID token: the session is about
-    /// a person. The tokens of a Log in as session name the person in their verified access token instead; the
-    /// session has no refresh token, no name and no e-mail, and ends with the Log in as session.
+    /// The session of a finished sign-in, about the person [`Tokens::subject`] names: from the verified ID token,
+    /// or, for an app that asks for Organization access only, from the verified access token; tokens that name
+    /// nobody are refused. Name and e-mail come from the ID token only. The tokens of a Log in as session name the
+    /// person in their verified access token; the session has no refresh token and ends with the Log in as session.
     pub fn from_sign_in(tokens: &Tokens) -> Result<Self, Error> {
+        let subject = tokens.subject().ok_or(IdTokenError::Missing)?.to_string();
+        let claims = tokens.id_token_claims();
         let expires_at = tokens.expires_at().and_then(seconds);
-        let (subject, name, email, expires_at) = match (tokens.act_as(), tokens.id_token_claims()) {
-            (Some(act_as), _) => (
-                act_as.subject().to_string(),
-                None,
-                None,
-                Some(expires_at.map_or(act_as.ends_at(), |at| at.min(act_as.ends_at()))),
-            ),
-            (None, Some(claims)) => (
-                claims.subject().to_string(),
-                claims.name().map(str::to_string),
-                claims.email().map(str::to_string),
-                expires_at,
-            ),
-            (None, None) => return Err(IdTokenError::Missing.into()),
+        let expires_at = match tokens.act_as() {
+            Some(act_as) => {
+                Some(expires_at.map_or(act_as.ends_at(), |at| at.min(act_as.ends_at())))
+            }
+            None => expires_at,
         };
+        let name = claims.and_then(|claims| claims.name()).map(str::to_string);
+        let email = claims.and_then(|claims| claims.email()).map(str::to_string);
         Ok(Self {
             access_token: tokens.access_token().clone(),
             refresh_token: if tokens.act_as().is_some() {
@@ -91,20 +96,28 @@ impl WebSession {
             email,
             active_organization: tokens.active_organization().map(str::to_string),
             act_as: tokens.act_as().cloned(),
+            app_data: None,
+            subject_from_access_token: claims.is_none() && tokens.act_as().is_none(),
         })
     }
 
     /// The same person with the tokens of a refresh or of a switch of Organization: the new refresh token when the
     /// issuer rotated it, else the one kept, and the Organization the new tokens act in. A refresh whose ID token
-    /// names another person is refused, and so is any for a Log in as session, which is never renewed.
+    /// names another person (ID token or access token) is refused, and so is one that names nobody when the
+    /// session's person came from the access token, and any for a Log in as session, which is never renewed. The
+    /// app's data stays.
     pub fn refreshed(&self, tokens: &Tokens) -> Result<Self, Error> {
         if self.act_as.is_some() {
             return Err(ActAsError::Ended.into());
         }
-        if let Some(claims) = tokens.id_token_claims()
-            && claims.subject() != self.subject
-        {
-            return Err(IdTokenError::SubjectMismatch.into());
+        match tokens.subject() {
+            Some(subject) if subject != self.subject => {
+                return Err(IdTokenError::SubjectMismatch.into());
+            }
+            None if self.subject_from_access_token => {
+                return Err(IdTokenError::SubjectMismatch.into());
+            }
+            _ => {}
         }
         Ok(Self {
             access_token: tokens.access_token().clone(),
@@ -116,6 +129,25 @@ impl WebSession {
             active_organization: tokens.active_organization().map(str::to_string),
             ..self.clone()
         })
+    }
+
+    /// The same session with `data` of the application, such as the id of this sign-in, kept with the tokens in the
+    /// sealed cookie and through every renewal. Keep it small: the whole sealed session must fit in a cookie, and
+    /// [`CookieSealer::seal_session`](super::CookieSealer::seal_session) refuses one that does not.
+    pub fn with_app_data<T: Serialize>(&self, data: &T) -> Result<Self, Error> {
+        let data = serde_json::to_value(data)
+            .map_err(|error| Error::Configuration(format!("the app data: {error}")))?;
+        Ok(Self {
+            app_data: Some(data),
+            ..self.clone()
+        })
+    }
+
+    /// The application's data, read as `T`; `None` when there is none or it is not a `T`.
+    pub fn app_data<T: DeserializeOwned>(&self) -> Option<T> {
+        self.app_data
+            .as_ref()
+            .and_then(|data| T::deserialize(data).ok())
     }
 
     /// The Organization the access token acts in; `None` while the person, who belongs to several, has not chosen.
@@ -201,6 +233,8 @@ impl WebSession {
                 actor: act_as.actor().to_string(),
                 ends_at: act_as.ends_at(),
             }),
+            app_data: self.app_data.clone(),
+            subject_from_access_token: self.subject_from_access_token,
         }
     }
 
@@ -221,6 +255,8 @@ impl WebSession {
                     act_as.ends_at,
                 )
             }),
+            app_data: sealed.app_data.clone(),
+            subject_from_access_token: sealed.subject_from_access_token,
         }
     }
 }
@@ -231,6 +267,7 @@ impl std::fmt::Debug for WebSession {
             .field("expires_at", &self.expires_at)
             .field("active_organization", &self.active_organization)
             .field("act_as", &self.act_as)
+            .field("has_app_data", &self.app_data.is_some())
             .finish_non_exhaustive()
     }
 }

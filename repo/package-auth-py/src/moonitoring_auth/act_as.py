@@ -5,18 +5,14 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import urlsplit
 
-import jwt
-
+from .access_token import verify_organization_token
 from .authorization import PendingAuthorization
 from .config import ClientConfig
 from .environment import is_loopback
-from .errors import ActAsError, ActAsReason, ConfigurationError
+from .errors import AccessTokenError, ActAsError, ActAsReason, ConfigurationError
 from .id_token import Expected
 from .secret import Secret
 from .tokens import ActAs, Tokens
-
-#: The audience of a Log in as access token.
-AUDIENCE = "organization"
 
 
 def check_act_as_endpoint(config: ClientConfig) -> None:
@@ -51,34 +47,16 @@ def announced_session(pending: PendingAuthorization, tokens: Tokens) -> str | No
 def verify_access_token(
     token: Secret, alg: str, key: Any, expected: Expected, session: str, organization: str | None
 ) -> ActAs:
-    """Verifies the access token of a Log in as session: the issuer's signature, ``iss``, ``exp`` and ``nbf``, ``aud``
-    ``organization`` (alone), ``org`` the answer's ``active_organization``, ``sid`` the session, ``client_id`` this
-    client, ``sub`` and ``act.sub``."""
+    """Verifies the access token of a Log in as session: an Organization token of this issuer for this app (see
+    :func:`~moonitoring_auth.access_token.verify_organization_token`; a person with no Organization has no ``org``),
+    with ``sid`` the session and ``act.sub`` the staff member."""
     try:
-        claims = jwt.decode(
-            token.expose(),
-            key,
-            algorithms=[alg],
-            issuer=expected.issuer,
-            leeway=expected.clock_skew,
-            options={"verify_aud": False, "require": ["exp", "iss", "sub"]},
-        )
-    except jwt.InvalidTokenError as error:
+        claims = verify_organization_token(token, alg, key, expected, organization)
+    except AccessTokenError as error:
         raise ActAsError(ActAsReason.INVALID_TOKEN) from error
     act = claims.get("act")
     actor = act.get("sub") if isinstance(act, dict) else None
-    subject, audience = claims.get("sub"), claims.get("aud")
-    if (
-        audience not in (AUDIENCE, [AUDIENCE])
-        or organization is None
-        or claims.get("org") != organization
-        or claims.get("sid") != session
-        or claims.get("client_id") != expected.client_id
-        or not isinstance(subject, str)
-        or not subject
-        or not isinstance(actor, str)
-        or not actor
-    ):
+    if not isinstance(claims.get("sid"), str) or claims["sid"] != session or not isinstance(actor, str) or not actor:
         raise ActAsError(ActAsReason.INVALID_TOKEN)
     # The library has already read ``exp`` as a number.
-    return ActAs(session=session, subject=subject, actor=actor, ends_at=int(claims["exp"]))
+    return ActAs(session=session, subject=claims["sub"], actor=actor, ends_at=int(claims["exp"]))

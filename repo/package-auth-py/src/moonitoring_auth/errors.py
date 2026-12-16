@@ -166,6 +166,14 @@ class IdTokenError(MoonitoringAuthError):
         self.reason = reason
 
 
+class AccessTokenError(MoonitoringAuthError):
+    """The access token of a sign-in without an ID token is a JWT, but not a valid Organization token of this issuer
+    for this app."""
+
+    def __init__(self) -> None:
+        super().__init__("the access token is not a valid Organization token of this issuer")
+
+
 class TimedOutError(MoonitoringAuthError):
     """The person did not come back from the browser in time."""
 

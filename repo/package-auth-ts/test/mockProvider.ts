@@ -20,7 +20,8 @@ export const STAFF = 'staff-1'
 /** How the answer to a Log in as code is wrong. */
 export type ActAsMode
   = | 'good' | 'wrong_sid' | 'no_act' | 'wrong_client' | 'expired' | 'other_key' | 'no_act_as' | 'other_session'
-    | 'wrong_aud' | 'aud_array' | 'many_aud' | 'wrong_org' | 'no_org' | 'wrong_iss'
+    | 'wrong_aud' | 'aud_array' | 'many_aud' | 'wrong_org' | 'no_org' | 'wrong_iss' | 'no_active_organization'
+    | 'no_organization'
 
 export type IdTokenMode
   = | 'good' | 'none' | 'wrong_nonce' | 'no_nonce' | 'wrong_audience' | 'many_audiences' | 'wrong_issuer'
@@ -56,6 +57,10 @@ export interface Knobs {
   /** What the revocation endpoint answers instead of 200, as JSON. */
   revocationBody?: unknown
   actAs: ActAsMode
+  /** The access token of every answer (a person's or a Log in as one), instead of the usual one. */
+  accessToken?: string
+  /** A switch leaves `activeOrganization` as the knob says, instead of the Organization asked for. */
+  fixedOrganization?: boolean
   /** A person's code, or a refresh, is answered with `act_as`, as if it were a Log in as one. */
   actAsOnPersonCode: boolean
 }
@@ -63,6 +68,8 @@ export interface Knobs {
 export interface MockProvider {
   issuer: string
   knobs: Knobs
+  /** Signs `claims` as the issuer (`issuer-key`), or with a key it never published. */
+  sign(claims: JWTPayload, signedBy?: 'issuer' | 'other'): Promise<string>
   fetch: (input: string, init?: RequestInit) => Promise<Response>
   /** What the issuer's sign-in page does: records the request and gives the query of its redirect. */
   authorize(url: string): string
@@ -183,7 +190,7 @@ export async function createMockProvider(): Promise<MockProvider> {
     if (mode === 'aud_array') claims.aud = ['organization']
     if (mode === 'many_aud') claims.aud = ['organization', 'test-app']
     if (mode === 'wrong_org') claims.org = OTHER_ORGANIZATION
-    if (mode === 'no_org') delete claims.org
+    if (mode === 'no_org' || mode === 'no_organization') delete claims.org
     if (mode === 'wrong_iss') claims.iss = 'https://evil.example'
     const key = mode === 'other_key' ? otherKeys.privateKey : issuerKeys.privateKey
     return new SignJWT(claims).setProtectedHeader({ alg: 'ES256', kid: 'issuer-key', typ: 'at+jwt' }).sign(key)
@@ -233,10 +240,16 @@ export async function createMockProvider(): Promise<MockProvider> {
               access_token: await actAsToken(issued.session, endsAt),
               token_type: 'Bearer',
               expires_in: knobs.expiresIn,
-              active_organization: ORGANIZATION,
+              ...(knobs.actAs === 'no_active_organization' || knobs.actAs === 'no_organization' ? {} : { active_organization: ORGANIZATION }),
               act_as: { session: knobs.actAs === 'other_session' ? crypto.randomUUID() : issued.session, ends_at: new Date(endsAt * 1000).toISOString() },
             }
             if (knobs.actAs === 'no_act_as') delete answer.act_as
+            if (knobs.accessToken !== undefined) {
+              // A token of the shared fixture, with the answer's Organization of the knobs.
+              answer.access_token = knobs.accessToken
+              delete answer.active_organization
+              if (knobs.activeOrganization !== undefined) answer.active_organization = knobs.activeOrganization
+            }
             return json(200, answer)
           }
           nonce = issued.nonce
@@ -253,14 +266,14 @@ export async function createMockProvider(): Promise<MockProvider> {
               reason: 'Only insurance brokers',
             })
           }
-          if (organization !== null) knobs.activeOrganization = organization
+          if (organization !== null && !knobs.fixedOrganization) knobs.activeOrganization = organization
           knobs.refreshCounter += 1
         }
         else {
           return json(400, { error: 'unsupported_grant_type' })
         }
         const answer: Record<string, unknown> = {
-          access_token: `access-${knobs.refreshCounter}`,
+          access_token: knobs.accessToken ?? `access-${knobs.refreshCounter}`,
           token_type: 'Bearer',
           expires_in: knobs.expiresIn,
           refresh_token: `refresh-${knobs.refreshCounter}`,
@@ -280,6 +293,9 @@ export async function createMockProvider(): Promise<MockProvider> {
   return {
     issuer: ISSUER,
     knobs,
+    sign: (claims, signedBy = 'issuer') =>
+      new SignJWT(claims).setProtectedHeader({ alg: 'ES256', kid: 'issuer-key', typ: 'at+jwt' })
+        .sign(signedBy === 'other' ? otherKeys.privateKey : issuerKeys.privateKey),
     async fetch(input, init = {}) {
       const request = new Request(input, init)
       const path = new URL(request.url).pathname

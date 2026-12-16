@@ -3,10 +3,11 @@
 
 use serde::Deserialize;
 
+use crate::access_token::{self, Path, Refused};
 use crate::http::Http;
-use crate::id_token::{Expected, accepted_algorithm, read_header};
+use crate::id_token::Expected;
 use crate::jwks::JwksCache;
-use crate::{ActAsError, Error, IdTokenError, Secret};
+use crate::{ActAsError, Error, Secret};
 
 /// A Log in as session, from the token `access` issued for it. The access token is verified: signed by the
 /// issuer for this app and this session.
@@ -56,29 +57,6 @@ pub(crate) struct ActAsAnswer {
     pub(crate) session: String,
 }
 
-/// `act` of the token: who acts.
-#[derive(Deserialize)]
-struct Actor {
-    sub: String,
-}
-
-/// What the session's access token says.
-#[derive(Deserialize)]
-struct SessionClaims {
-    sub: String,
-    exp: u64,
-    #[serde(default)]
-    aud: Option<crate::Audience>,
-    #[serde(default)]
-    org: Option<String>,
-    #[serde(default)]
-    sid: Option<String>,
-    #[serde(default)]
-    client_id: Option<String>,
-    #[serde(default)]
-    act: Option<Actor>,
-}
-
 /// Whether `value` is a UUID in its usual form, as `access` gives a session or an Organization id: nothing else
 /// reaches the Console or the token endpoint.
 pub(crate) fn is_uuid(value: &str) -> bool {
@@ -89,12 +67,8 @@ pub(crate) fn is_uuid(value: &str) -> bool {
         })
 }
 
-/// The audience of a person's Organization token.
-const ORGANIZATION_AUDIENCE: &str = "organization";
-
-/// Verifies the access token of the Log in as session `session`: the issuer's signature (with the algorithms of
-/// ID tokens), `iss`, `exp` and `nbf`, `sid` the session, `client_id` this app, a person in `sub`, a member of
-/// staff in `act`, `aud` an Organization token's and `org` the answer's `active_organization`.
+/// Verifies the access token of the Log in as session `session`: a person's Organization token
+/// ([`access_token::verify`]) whose `sid` is the session and whose `act` names a member of staff.
 pub(crate) async fn verify(
     token: &Secret,
     session: &str,
@@ -103,44 +77,26 @@ pub(crate) async fn verify(
     keys: &JwksCache,
     http: &Http,
 ) -> Result<ActAs, Error> {
-    let invalid = || Error::ActAs(ActAsError::InvalidToken);
-    let header = read_header(token.expose()).map_err(|_| invalid())?;
-    let alg = accepted_algorithm(&header.alg, expected.algorithms).map_err(|_| invalid())?;
-    let key = match keys.key_for(http, header.kid.as_deref(), alg).await {
-        Ok(key) => key,
-        Err(Error::IdToken(IdTokenError::UnknownKey)) => return Err(invalid()),
-        Err(other) => return Err(other),
-    };
-    let mut validation = jsonwebtoken::Validation::new(alg);
-    validation.set_issuer(&[expected.issuer]);
-    validation.validate_aud = false;
-    validation.set_required_spec_claims(&["exp", "iss", "sub"]);
-    validation.validate_nbf = true;
-    validation.leeway = expected.clock_skew.as_secs();
-    let claims = jsonwebtoken::decode::<SessionClaims>(token.expose(), &key, &validation)
-        .map_err(|_| invalid())?
-        .claims;
-    let actor = claims.act.map(|act| act.sub).unwrap_or_default();
-    let organization_token = match &claims.aud {
-        Some(crate::Audience::One(audience)) => audience == ORGANIZATION_AUDIENCE,
-        Some(crate::Audience::Many(audiences)) => audiences == &[ORGANIZATION_AUDIENCE],
-        None => false,
-    };
-    if !organization_token
-        || claims.org.is_none()
-        || claims.org.as_deref() != active_organization
-        || claims.sid.as_deref() != Some(session)
-        || claims.client_id.as_deref() != Some(expected.client_id)
-        || claims.sub.is_empty()
-        || actor.is_empty()
+    let verified = match access_token::verify(
+        token,
+        active_organization,
+        Path::ActAs(session),
+        expected,
+        keys,
+        http,
+    )
+    .await
     {
-        return Err(invalid());
-    }
+        Ok(verified) => verified,
+        Err(Refused::Invalid) => return Err(ActAsError::InvalidToken.into()),
+        Err(Refused::Unavailable(error)) => return Err(error),
+    };
+    let actor = verified.actor.ok_or(ActAsError::InvalidToken)?;
     Ok(ActAs {
         session: session.to_string(),
-        subject: claims.sub,
+        subject: verified.subject,
         actor,
-        ends_at: claims.exp,
+        ends_at: verified.expires_at,
     })
 }
 

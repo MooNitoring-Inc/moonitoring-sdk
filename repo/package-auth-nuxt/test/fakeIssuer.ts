@@ -26,7 +26,7 @@ export const STAFF = 'staff-1'
 /** How the answer to a Log in as code is wrong. */
 export type ActAsMode
   = | 'good' | 'wrong_sid' | 'no_act' | 'wrong_client' | 'expired' | 'other_key' | 'no_act_as' | 'wrong_aud' | 'wrong_org'
-    | 'wrong_iss'
+    | 'wrong_iss' | 'no_organization'
 
 export type IdTokenMode
   = | 'good' | 'none' | 'wrong_nonce' | 'no_nonce' | 'wrong_audience' | 'many_audiences' | 'wrong_issuer'
@@ -61,6 +61,10 @@ export interface FakeIssuer {
     actAsSeconds: number
     /** A person's code is answered with `act_as`, as if it were a Log in as one. */
     actAsOnPersonCode: boolean
+    /** The access token of a person's sign-in or renewal, instead of `access-<n>`. */
+    accessToken?: string
+    /** A switch leaves `activeOrganization` as the knob says, instead of the Organization asked for. */
+    fixedOrganization?: boolean
   }
   /** The Console's address of Log in as, on this server (which never answers it: `authorizeActAs` does). */
   actAsEndpoint: string
@@ -68,6 +72,8 @@ export interface FakeIssuer {
   authorize(url: string): string
   /** What the Console's act-as page does: a code bound to the `session` asked for, and the `state`; no `iss`. */
   authorizeActAs(url: string): string
+  /** Signs `claims` with the issuer's key (`issuer-key`), or with the key it never published. */
+  sign(claims: JWTPayload, signedBy?: 'issuer' | 'other'): Promise<string>
   close(): Promise<void>
 }
 
@@ -166,6 +172,7 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
     if (mode === 'wrong_aud') claims.aud = CLIENT_ID
     if (mode === 'wrong_org') claims.org = OTHER_ORGANIZATION
     if (mode === 'wrong_iss') claims.iss = 'https://evil.example'
+    if (mode === 'no_organization') delete claims.org
     const key = await importPKCS8(mode === 'other_key' ? OTHER_KEY : ISSUER_KEY, 'ES256')
     return new SignJWT(claims).setProtectedHeader({ alg: 'ES256', kid: 'issuer-key', typ: 'at+jwt' }).sign(key)
   }
@@ -218,10 +225,16 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
               access_token: await actAsToken(issued.session, endsAt),
               token_type: 'Bearer',
               expires_in: knobs.expiresIn,
-              active_organization: ORGANIZATION,
+              ...(knobs.actAs === 'no_organization' ? {} : { active_organization: ORGANIZATION }),
               act_as: { session: issued.session, ends_at: new Date(endsAt * 1000).toISOString() },
             }
             if (knobs.actAs === 'no_act_as') delete answer.act_as
+            if (knobs.accessToken !== undefined) {
+              // A token of the shared fixture, with the answer's Organization of the knobs.
+              answer.access_token = knobs.accessToken
+              delete answer.active_organization
+              if (knobs.activeOrganization !== undefined) answer.active_organization = knobs.activeOrganization
+            }
             return json(200, answer)
           }
           nonce = issued.nonce
@@ -237,14 +250,14 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
               reason: 'Only insurance brokers',
             })
           }
-          if (organization !== null) knobs.activeOrganization = organization
+          if (organization !== null && !knobs.fixedOrganization) knobs.activeOrganization = organization
           knobs.refreshCounter += 1
         }
         else {
           return json(400, { error: 'unsupported_grant_type' })
         }
         const answer: Record<string, unknown> = {
-          access_token: `access-${knobs.refreshCounter}`,
+          access_token: knobs.accessToken ?? `access-${knobs.refreshCounter}`,
           token_type: 'Bearer',
           expires_in: knobs.expiresIn,
           refresh_token: `refresh-${knobs.refreshCounter}`,
@@ -291,6 +304,9 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
       })
       return new URLSearchParams({ code, state: query.get('state') ?? '' }).toString()
     },
+    sign: async (claims, signedBy = 'issuer') =>
+      new SignJWT(claims).setProtectedHeader({ alg: 'ES256', kid: 'issuer-key', typ: 'at+jwt' })
+        .sign(await importPKCS8(signedBy === 'other' ? OTHER_KEY : ISSUER_KEY, 'ES256')),
     close: () => new Promise(resolve => server.close(() => resolve())),
   }
 }

@@ -10,10 +10,11 @@ from typing import Any
 import httpx
 
 from ._core import Core, Request, base_headers, check_config, given_metadata, read_json, unreachable, with_source
+from .access_token import is_jwt, verify_person_token
 from .act_as import verify_access_token
 from .authorization import AuthorizationOptions, AuthorizationRequest, CallbackParams, PendingAuthorization
 from .config import ClientConfig, HeaderSource
-from .errors import ActAsError, ActAsReason, IdTokenError, IdTokenReason, StatusError
+from .errors import AccessTokenError, ActAsError, ActAsReason, IdTokenError, IdTokenReason, StatusError
 from .id_token import read_header, verify
 from .metadata import ProviderMetadata, oauth_document_url, openid_document_url
 from .secret import Secret
@@ -78,7 +79,8 @@ class AsyncClient:
     async def finish_sign_in(self, pending: PendingAuthorization, callback: CallbackParams) -> Tokens:
         """Checks the answer (``state``, ``iss``, error), exchanges the code with the PKCE verifier and verifies the ID
         token with the sign-in's ``nonce``. An ID token is required when the sign-in sent a ``nonce``. A Log in as
-        sign-in gets ``act_as`` from its verified access token."""
+        sign-in gets ``act_as`` from its verified access token. Without an ID token, an access token that is a JWT is
+        verified as an Organization token and gives the tokens their ``subject``."""
         tokens = self._core.tokens(await self._send(self._core.code_exchange(pending, callback)))
         session = self._core.act_as_session(pending, tokens)
         if tokens.id_token is not None:
@@ -86,9 +88,11 @@ class AsyncClient:
         elif pending.nonce is not None:
             raise IdTokenError(IdTokenReason.MISSING)
         if session is not None:
-            tokens = tokens.with_act_as(
+            return tokens.with_act_as(
                 await self._verify_act_as(tokens.access_token, session, tokens.active_organization)
             )
+        if tokens.id_token is None:
+            return await self._with_access_token_subject(tokens)
         return tokens
 
     async def refresh(self, refresh_token: Secret, params: dict[str, str] | None = None) -> Tokens:
@@ -139,7 +143,20 @@ class AsyncClient:
             raise ActAsError(ActAsReason.UNEXPECTED)
         if tokens.id_token is not None:
             return tokens.with_claims(await self.verify_id_token(tokens.id_token, None))
-        return tokens
+        return await self._with_access_token_subject(tokens)
+
+    async def _with_access_token_subject(self, tokens: Tokens) -> Tokens:
+        """The tokens with the ``sub`` of their access token when it is a JWT, verified as an Organization token of
+        this issuer; unchanged when it is not a JWT. Fetching the keys may fail as usual."""
+        if not is_jwt(tokens.access_token):
+            return tokens
+        expected = self._core.expected(None)
+        try:
+            alg, key = await self._key(tokens.access_token, expected.algorithms)
+        except IdTokenError as error:
+            raise AccessTokenError() from error
+        subject = verify_person_token(tokens.access_token, alg, key, expected, tokens.active_organization)
+        return tokens.with_access_token_subject(subject)
 
     async def _verify_act_as(self, access_token: Secret, session: str, organization: str | None) -> ActAs:
         expected = self._core.expected(None)

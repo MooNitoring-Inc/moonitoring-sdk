@@ -4,6 +4,7 @@ use std::time::SystemTime;
 
 use url::Url;
 
+use crate::access_token::{self, Path, Refused, is_jwt};
 use crate::act_as::{self, is_uuid};
 use crate::authorization::{self, chosen_redirect, chosen_scopes};
 use crate::discovery::safe_endpoint;
@@ -156,6 +157,10 @@ impl Client {
     /// A Log in as sign-in must come back with the token of its session, and any other with a person's own: the
     /// session's access token is verified (the issuer's signature, this app, this session, the member of staff in
     /// `act`) and given as [`Tokens::act_as`]. It has no refresh token and, today, no ID token.
+    ///
+    /// A person's sign-in that asked for no `openid` (an app with Organization access only) gets no ID token: its
+    /// access token, when it is a JWT, is verified as an Organization token of this issuer for this app, and its
+    /// `sub` becomes [`Tokens::subject`]; one that is not valid is refused with [`Error::InvalidAccessToken`].
     pub async fn finish_sign_in(
         &self,
         pending: &PendingAuthorization,
@@ -195,12 +200,34 @@ impl Client {
                 Ok(tokens.with_claims(claims))
             }
             (None, Some(_)) => Err(IdTokenError::Missing.into()),
-            (None, None) => Ok(tokens),
+            (None, None) => self.with_access_subject(tokens).await,
+        }
+    }
+
+    /// The tokens of a person's sign-in without an ID token, with the subject of their access token once it is
+    /// verified as an Organization token of this issuer for this app. An opaque token is left as it is.
+    async fn with_access_subject(&self, tokens: Tokens) -> Result<Tokens, Error> {
+        if tokens.act_as().is_some() || !is_jwt(tokens.access_token().expose()) {
+            return Ok(tokens);
+        }
+        let verified = access_token::verify(
+            tokens.access_token(),
+            tokens.active_organization(),
+            Path::Person,
+            &self.expected(None),
+            &self.keys,
+            &self.http,
+        )
+        .await;
+        match verified {
+            Ok(verified) => Ok(tokens.with_access_subject(verified.subject)),
+            Err(Refused::Invalid) => Err(Error::InvalidAccessToken),
+            Err(Refused::Unavailable(error)) => Err(error),
         }
     }
 
     /// Renews the tokens with a refresh token. The issuer may rotate it: keep the one the answer carries, when it
-    /// carries one. A new ID token, when given, is verified.
+    /// carries one. A new ID token, when given, is verified; without one, the access token is, as at the sign-in.
     pub async fn refresh(&self, refresh_token: &Secret) -> Result<Tokens, Error> {
         self.refresh_with(refresh_token, &[]).await
     }
@@ -255,7 +282,7 @@ impl Client {
                 let claims = self.verify(&id_token, None).await?;
                 Ok(tokens.with_claims(claims))
             }
-            None => Ok(tokens),
+            None => self.with_access_subject(tokens).await,
         }
     }
 

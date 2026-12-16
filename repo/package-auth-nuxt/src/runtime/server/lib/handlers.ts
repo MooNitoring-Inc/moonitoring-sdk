@@ -4,6 +4,7 @@ import {
   getRequestHeader,
   getRequestURL,
   readBody,
+  sealSession,
   sendRedirect,
   sendNoContent,
   setResponseHeader,
@@ -30,7 +31,22 @@ interface SessionData {
   activeOrganization?: string
   /** A Log in as session: no refresh token, never renewed, over at `endsAt`. */
   actAs?: { session: string, actor: string, endsAt: number }
+  /** The app's own small slot, JSON; kept across renewals, never sent to the page. */
+  appData?: unknown
+  /**
+   * Whether the person came from the access token (no ID token at the sign-in): a renewal must then name them again.
+   * Required in a signed-in session: one without it does not open, and the person signs in again.
+   */
+  subjectFromAccessToken?: boolean
 }
+
+/** Whether a signed-in session says where its person came from, which every session sealed by this module does. */
+function isComplete(data: SessionData): data is SessionData & { subjectFromAccessToken: boolean } {
+  return typeof data.subjectFromAccessToken === 'boolean'
+}
+
+/** The largest sealed session cookie: browsers keep cookies of up to 4096 bytes, name and attributes included. */
+const MAX_SEALED_SESSION = 3800
 
 /**
  * Every member of the session, unset: h3 merges an update into the session the request's cookie holds, even after a
@@ -43,6 +59,8 @@ const NO_SESSION: { [K in keyof Required<SessionData>]: undefined } = {
   user: undefined,
   activeOrganization: undefined,
   actAs: undefined,
+  appData: undefined,
+  subjectFromAccessToken: undefined,
 }
 
 interface SignInData {
@@ -77,6 +95,10 @@ export interface AuthHandlers {
   user(event: H3Event): Promise<MoonitoringUser | null>
   /** The session as the app's server may see it (never a token), or `null`. */
   getSession(event: H3Event): Promise<MoonitoringSession | null>
+  /** The app's data in the session, or `null` when there is none or nobody is signed in. */
+  appData(event: H3Event): Promise<unknown | null>
+  /** Keeps JSON `data` in the sealed session (`null` clears it); 401 when nobody is signed in. */
+  setAppData(event: H3Event, data: unknown): Promise<void>
 }
 
 /** What an error answer may say about a refusal: never a token, never the server's free text but the reason. */
@@ -91,7 +113,8 @@ function refusalData(error: MoonitoringAuthError): Record<string, string> {
 /** Refusals of a renewal that end the session: the refresh token is spent or refused. */
 function endsSession(error: unknown): error is MoonitoringAuthError {
   return error instanceof MoonitoringAuthError
-    && (error.code === 'oauth' || error.code === 'subject_mismatch' || error.code.startsWith('id_token') || error.code.startsWith('act_as'))
+    && (error.code === 'oauth' || error.code === 'subject_mismatch' || error.code === 'access_token_invalid'
+      || error.code.startsWith('id_token') || error.code.startsWith('act_as'))
 }
 
 export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): AuthHandlers {
@@ -101,12 +124,23 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
   const auth = createMoonitoringAuth(config, fetcher)
   const name = config.cookieName ?? 'moonitoring-session'
   const cookie = { httpOnly: true, secure: config.secureCookies ?? true, sameSite: 'lax' as const, path: '/' }
-  const sessionOf = (event: H3Event) => useSession<SessionData>(event, {
+  const sessionConfig = {
     name,
     password: config.sessionPassword,
     maxAge: config.sessionMaxAge ?? 30 * 24 * 3600,
     cookie,
-  })
+  }
+  const sessionOf = (event: H3Event) => useSession<SessionData>(event, sessionConfig)
+
+  /**
+   * Fails loudly when the session no longer fits in its cookie (larger tokens after a renewal, say): the session is
+   * cleared and a `configuration` error thrown, rather than a cookie the browser would drop without a word.
+   */
+  const ensureFits = async (event: H3Event) => {
+    if ((await sealSession(event, sessionConfig)).length <= MAX_SEALED_SESSION) return
+    await (await sessionOf(event)).clear()
+    throw new MoonitoringAuthError('configuration', 'the session is too large for its cookie')
+  }
   const signInOf = (event: H3Event) => useSession<SignInData>(event, {
     name: `${name}-signin`,
     password: config.sessionPassword,
@@ -135,6 +169,11 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
     const session = await sessionOf(event)
     const data = session.data
     if (!data.accessToken || !data.user) return null
+    if (!isComplete(data)) {
+      // A session that does not say where its person came from does not open: the person signs in again.
+      await session.clear()
+      return null
+    }
     const now = Math.floor(Date.now() / 1000)
     if (data.actAs) {
       // A Log in as session is never renewed: past its end it is over.
@@ -151,7 +190,7 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
     }
     let tokens: Tokens
     try {
-      tokens = await auth.refresh(data.refreshToken)
+      tokens = await auth.refresh(data.refreshToken, { expectedSubject: data.user.sub, requireSubject: data.subjectFromAccessToken })
     }
     catch (error) {
       // A refused renewal (revoked, expired, reused, no longer admitted) ends the session; anything else is passed on.
@@ -162,16 +201,13 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
       }
       throw error
     }
-    if (tokens.claims && tokens.claims.sub !== data.user.sub) {
-      await session.clear()
-      return null
-    }
     await session.update({
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken ?? data.refreshToken,
       expiresAt: tokens.expiresAt,
       activeOrganization: tokens.activeOrganization,
     })
+    await ensureFits(event)
     return tokens.accessToken
   }
 
@@ -236,6 +272,9 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
         }
         throw error
       }
+      // A person's session needs a subject: the ID token's, or the access token's when the app asks for no scope.
+      const subject = tokens.subject
+      if (!tokens.actAs && !subject) throw createError({ statusCode: 400, statusMessage: 'The sign-in could not be completed.' })
       const session = await sessionOf(event)
       // A session this browser had is replaced: its token is revoked first, so it cannot outlive it.
       const previous = session.data
@@ -251,21 +290,25 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
           actAs: { session: id, actor, endsAt },
           user: { sub: subject },
           activeOrganization: tokens.activeOrganization,
+          subjectFromAccessToken: false,
         })
+        await ensureFits(event)
         await sendRedirect(event, safeReturnTo(returnTo), 302)
         return
       }
+      // Name and e-mail come from the ID token only.
       const claims = tokens.claims
-      if (!claims) throw createError({ statusCode: 400, statusMessage: 'The sign-in could not be completed.' })
       await session.clear()
       await session.update({
         ...NO_SESSION,
         accessToken: tokens.accessToken,
         refreshToken: tokens.refreshToken,
         expiresAt: tokens.expiresAt,
-        user: { sub: claims.sub, name: claims.name, email: claims.email, picture: claims.picture },
+        user: { sub: subject!, name: claims?.name, email: claims?.email, picture: claims?.picture },
         activeOrganization: tokens.activeOrganization,
+        subjectFromAccessToken: claims === undefined,
       })
+      await ensureFits(event)
       await sendRedirect(event, safeReturnTo(returnTo), 302)
     },
 
@@ -284,7 +327,10 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
       if (!sameOrigin(event)) throw createError({ statusCode: 403, statusMessage: 'A switch is accepted only from this site.' })
       const session = await sessionOf(event)
       const data = session.data
-      if (!data.accessToken || !data.user) throw createError({ statusCode: 401, statusMessage: 'Nobody is signed in.' })
+      if (!data.accessToken || !data.user || !isComplete(data)) {
+        await session.clear()
+        throw createError({ statusCode: 401, statusMessage: 'Nobody is signed in.' })
+      }
       if (data.actAs) throw createError({ statusCode: 409, statusMessage: 'A Log in as session keeps its Organization.' })
       const body = await readBody<{ organizationId?: unknown } | undefined>(event).catch(() => undefined)
       const organizationId = body?.organizationId
@@ -292,7 +338,10 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
       if (!data.refreshToken) throw createError({ statusCode: 409, statusMessage: 'This session cannot switch.' })
       let tokens: Tokens
       try {
-        tokens = await auth.switchOrganization(data.refreshToken, organizationId, data.user.sub)
+        tokens = await auth.switchOrganization(data.refreshToken, organizationId, {
+          expectedSubject: data.user.sub,
+          requireSubject: data.subjectFromAccessToken,
+        })
       }
       catch (error) {
         if (error instanceof MoonitoringAuthError) {
@@ -321,6 +370,7 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
         expiresAt: tokens.expiresAt,
         activeOrganization: tokens.activeOrganization,
       })
+      await ensureFits(event)
       return { activeOrganization: tokens.activeOrganization ?? null }
     },
 
@@ -335,6 +385,31 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
     },
 
     getSession,
+
+    async appData(event) {
+      if (!(await accessToken(event))) return null
+      return (await sessionOf(event)).data.appData ?? null
+    },
+
+    async setAppData(event, data) {
+      if (!(await accessToken(event))) throw createError({ statusCode: 401, statusMessage: 'Nobody is signed in.' })
+      let json: string | undefined
+      try {
+        json = JSON.stringify(data ?? null)
+      }
+      catch {
+        json = undefined
+      }
+      if (json === undefined) throw new MoonitoringAuthError('configuration', 'the app data must be JSON')
+      const session = await sessionOf(event)
+      const previous = session.data.appData
+      await session.update({ appData: data === null || data === undefined ? undefined : JSON.parse(json) })
+      // A cookie the browser would drop loses the whole session: refuse the data instead.
+      if ((await sealSession(event, sessionConfig)).length > MAX_SEALED_SESSION) {
+        await session.update({ appData: previous })
+        throw new MoonitoringAuthError('configuration', 'the app data is too large for the session cookie')
+      }
+    },
   }
 }
 

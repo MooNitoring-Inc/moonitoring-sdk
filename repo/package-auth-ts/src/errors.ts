@@ -29,6 +29,7 @@ export type AuthErrorCode
     | 'id_token_nonce'
     | 'id_token_missing_claim'
     | 'subject_mismatch'
+    | 'access_token_invalid'
     | 'act_as_invalid_session'
     | 'act_as_missing'
     | 'act_as_unexpected'

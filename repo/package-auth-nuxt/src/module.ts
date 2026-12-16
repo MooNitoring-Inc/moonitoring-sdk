@@ -18,13 +18,18 @@ export interface ModuleOptions {
    * `GET /auth/act-as` answers 404.
    */
   actAsEndpoint?: string
-  /** The scopes asked for. */
-  scopes: string[]
+  /**
+   * The scopes asked for; `openid profile email` by default. `[]` asks for Organization access only: no ID token,
+   * and the session's `user` is `{ sub }` from the access token.
+   */
+  scopes?: string[]
   /** The name of the session cookie. */
   cookieName: string
   /** The paths of the server routes. */
   routes: MoonitoringAuthRoutes
 }
+
+const DEFAULT_SCOPES = ['openid', 'profile', 'email']
 
 const logger = useLogger('@moonitoring/auth-nuxt')
 
@@ -46,7 +51,6 @@ export default defineNuxtModule<ModuleOptions>({
     clientId: '',
     redirectUri: '',
     environment: 'production',
-    scopes: ['openid', 'profile', 'email'],
     cookieName: 'moonitoring-session',
     routes: {
       login: '/auth/login',
@@ -63,13 +67,15 @@ export default defineNuxtModule<ModuleOptions>({
     if (options.environment === 'stage') logger.info('Sign in with MooNitoring uses stage')
 
     const config = nuxt.options.runtimeConfig
-    config.moonitoringAuth = defu(config.moonitoringAuth as Record<string, unknown> | undefined, {
+    const given = config.moonitoringAuth as Record<string, unknown> | undefined
+    // Set again after defu, which joins lists: `[]` must stay empty, and one list must not add to the other.
+    const scopes = Array.isArray(given?.scopes) ? given.scopes : (options.scopes ?? DEFAULT_SCOPES)
+    config.moonitoringAuth = defu(given, {
       clientId: options.clientId,
       clientSecret: '',
       redirectUri: options.redirectUri,
       environment: options.environment,
       issuer: options.issuer ?? '',
-      scopes: options.scopes,
       cookieName: options.cookieName,
       sessionPassword: '',
       headers: {} as Record<string, string>,
@@ -77,7 +83,9 @@ export default defineNuxtModule<ModuleOptions>({
       metadata: {} as Record<string, unknown>,
       actAsEndpoint: options.actAsEndpoint ?? '',
       secureCookies: !nuxt.options.dev,
+      scopes,
     })
+    config.moonitoringAuth.scopes = scopes
     config.public.moonitoringAuth = defu(config.public.moonitoringAuth as Record<string, unknown> | undefined, {
       routes: options.routes,
     })
@@ -102,6 +110,8 @@ export default defineNuxtModule<ModuleOptions>({
       { name: 'getMoonitoringUser', from: resolver.resolve('./runtime/server/utils/moonitoringAuth') },
       { name: 'getMoonitoringSession', from: resolver.resolve('./runtime/server/utils/moonitoringAuth') },
       { name: 'configureMoonitoringAuth', from: resolver.resolve('./runtime/server/utils/moonitoringAuth') },
+      { name: 'getMoonitoringAppData', from: resolver.resolve('./runtime/server/utils/moonitoringAuth') },
+      { name: 'setMoonitoringAppData', from: resolver.resolve('./runtime/server/utils/moonitoringAuth') },
     ])
     addImports({ name: 'useMoonitoringUser', from: resolver.resolve('./runtime/composables/useMoonitoringUser') })
     addPlugin(resolver.resolve('./runtime/plugins/user'))

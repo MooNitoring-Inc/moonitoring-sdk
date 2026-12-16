@@ -20,7 +20,9 @@ HttpOnly cookie and return paths restricted to the app's own site.
 They also share what MooNitoring adds to the standards:
 
 - **the active Organization** of the tokens, and the **switch** to another of the person's Organizations (a refresh
-  with `organization_id`); the web session keeps it;
+  with `organization_id`); the web session keeps it, with a small slot for the app's own data;
+- **apps that ask for Organization access only**: no scope and no ID token, the person read from the verified access
+  token;
 - **the issuer's refusals as typed errors**: the RFC 6749 `error` and `error_description`, a normalized kind, and
   MooNitoring's `refusal` and `reason` when an Organization does not admit the app (`organization_not_admitted`), the
   same for every package ([`testdata/refusals.json`](testdata/refusals.json)), and the `Retry-After` of a `429`;
@@ -95,7 +97,8 @@ const { user, loggedIn, login, logout } = useMoonitoringUser()
 used only when you name it (`Environment::Stage`, `Environment.STAGE`, `environment: 'stage'`), so nobody reaches it
 by mistake. Stage's hosts admit only MooNitoring's testers; every package adds the header your access to stage needs,
 fixed or made again before every call (a header source), since a proxy's ID token expires within the hour. Any other
-issuer (your own test server) is accepted if it is `https`, or `http` on a loopback address.
+issuer (your own test server) is accepted if it is `https`, or `http` on a loopback address: a development issuer in
+Docker is reached through a relay on `127.0.0.1` (each package's README shows one with socat).
 
 ## Development
 

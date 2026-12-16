@@ -133,3 +133,176 @@ async fn a_log_in_as_session_names_who_acts_is_never_renewed_and_ends_by_revokin
     assert_eq!(token.expose(), tokens.access_token().expose());
     assert_eq!(hint, TokenTypeHint::AccessToken);
 }
+
+#[tokio::test]
+async fn an_organization_only_session_has_its_person_from_the_access_token_and_keeps_the_apps_data()
+{
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    struct SignIn {
+        id: String,
+    }
+    let fake = Fake::start().await;
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../testdata/access-tokens.json")).unwrap();
+    let answer = common::access_token_case(&fake, &fixture["cases"][0]);
+    fake.knobs().access_token = Some(answer);
+    let client = Client::discover(fake.config().scopes(Vec::<String>::new()))
+        .await
+        .unwrap();
+    let sealer = CookieSealer::new(&[3; 32]).unwrap();
+    let request = client
+        .authorization_request(AuthorizationOptions::default())
+        .unwrap();
+    let answer = fake.authorize(request.url());
+    let tokens = client
+        .finish_sign_in(
+            request.pending(),
+            &CallbackParams::from_query(&answer).unwrap(),
+        )
+        .await
+        .unwrap();
+    let session = WebSession::from_sign_in(&tokens)
+        .unwrap()
+        .with_app_data(&SignIn {
+            id: "bab92aff".into(),
+        })
+        .unwrap();
+    assert_eq!(session.subject(), SUBJECT);
+    assert_eq!(session.name(), None);
+    assert!(!format!("{session:?}").contains("bab92aff"));
+
+    let opened = sealer
+        .open_session(&sealer.seal_session(&session).unwrap())
+        .unwrap();
+    assert_eq!(
+        opened.app_data::<SignIn>(),
+        Some(SignIn {
+            id: "bab92aff".into()
+        })
+    );
+    assert_eq!(opened.app_data::<u32>(), None, "not a u32");
+
+    let renewed = client
+        .refresh(opened.refresh_token().unwrap())
+        .await
+        .unwrap();
+    let renewed = opened.refreshed(&renewed).unwrap();
+    assert_eq!(
+        renewed.app_data::<SignIn>(),
+        Some(SignIn {
+            id: "bab92aff".into()
+        })
+    );
+
+    let huge = session.with_app_data(&"x".repeat(4000)).unwrap();
+    assert!(matches!(
+        sealer.seal_session(&huge),
+        Err(Error::Configuration(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_session_whose_renewal_names_another_person_is_refused() {
+    let fake = Fake::start().await;
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../testdata/access-tokens.json")).unwrap();
+    let mut case = fixture["cases"][0].clone();
+    let answer = common::access_token_case(&fake, &case);
+    fake.knobs().access_token = Some(answer);
+    let client = Client::discover(fake.config().scopes(Vec::<String>::new()))
+        .await
+        .unwrap();
+    let request = client
+        .authorization_request(AuthorizationOptions::default())
+        .unwrap();
+    let answer = fake.authorize(request.url());
+    let tokens = client
+        .finish_sign_in(
+            request.pending(),
+            &CallbackParams::from_query(&answer).unwrap(),
+        )
+        .await
+        .unwrap();
+    let session = WebSession::from_sign_in(&tokens).unwrap();
+    case["claims"]["sub"] = "person-2".into();
+    let answer = common::access_token_case(&fake, &case);
+    fake.knobs().access_token = Some(answer);
+    let renewed = client
+        .refresh(session.refresh_token().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.refreshed(&renewed),
+        Err(Error::IdToken(
+            moonitoring_auth::IdTokenError::SubjectMismatch
+        ))
+    ));
+}
+
+#[tokio::test]
+async fn a_renewal_that_names_nobody_ends_a_session_whose_person_came_from_the_access_token() {
+    let fake = Fake::start().await;
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../testdata/access-tokens.json")).unwrap();
+    let answer = common::access_token_case(&fake, &fixture["cases"][0]);
+    fake.knobs().access_token = Some(answer);
+    let client = Client::discover(fake.config().scopes(Vec::<String>::new()))
+        .await
+        .unwrap();
+    let sealer = CookieSealer::new(&[3; 32]).unwrap();
+    let request = client
+        .authorization_request(AuthorizationOptions::default())
+        .unwrap();
+    let answer = fake.authorize(request.url());
+    let tokens = client
+        .finish_sign_in(
+            request.pending(),
+            &CallbackParams::from_query(&answer).unwrap(),
+        )
+        .await
+        .unwrap();
+    let session = sealer
+        .open_session(
+            &sealer
+                .seal_session(&WebSession::from_sign_in(&tokens).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+    fake.knobs().access_token = Some(("an-opaque-token".into(), Some(common::ORGANIZATION.into())));
+    let renewed = client
+        .refresh(session.refresh_token().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(renewed.subject(), None);
+    assert!(matches!(
+        session.refreshed(&renewed),
+        Err(Error::IdToken(
+            moonitoring_auth::IdTokenError::SubjectMismatch
+        ))
+    ));
+}
+
+#[tokio::test]
+async fn a_session_whose_person_came_from_the_id_token_accepts_a_renewal_that_names_nobody() {
+    let fake = Fake::start().await;
+    let client = fake.client().await;
+    let request = client
+        .authorization_request(AuthorizationOptions::default())
+        .unwrap();
+    let answer = fake.authorize(request.url());
+    let tokens = client
+        .finish_sign_in(
+            request.pending(),
+            &CallbackParams::from_query(&answer).unwrap(),
+        )
+        .await
+        .unwrap();
+    let session = WebSession::from_sign_in(&tokens).unwrap();
+    fake.knobs().access_token = Some(("an-opaque-token".into(), Some(common::ORGANIZATION.into())));
+    let renewed = client
+        .refresh(session.refresh_token().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(renewed.subject(), None);
+    assert!(session.refreshed(&renewed).is_ok());
+}

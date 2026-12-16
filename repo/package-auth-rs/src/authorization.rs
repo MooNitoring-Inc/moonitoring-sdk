@@ -208,8 +208,13 @@ pub(crate) fn build(
         query
             .append_pair("response_type", "code")
             .append_pair("client_id", client_id)
-            .append_pair("redirect_uri", redirect_uri)
-            .append_pair("scope", &scopes.join(" "))
+            .append_pair("redirect_uri", redirect_uri);
+        // An app that asks for Organization access only names no scope: no `scope=` at all, which the Account
+        // app refuses.
+        if !scopes.is_empty() {
+            query.append_pair("scope", &scopes.join(" "));
+        }
+        query
             .append_pair("state", state.expose())
             .append_pair("code_challenge", pkce.challenge())
             .append_pair("code_challenge_method", "S256");

@@ -107,7 +107,7 @@ class Tokens:
     Keep ``refresh_token`` where only this application reads it: the operating system's credential store, or the
     server's session. ``active_organization`` is the Organization the tokens work in, none when the person has several
     and chose none (an id that is not a UUID is dropped). ``act_as`` is set for a Log in as session, whose answer has
-    no refresh token and no ID token.
+    no refresh token and no ID token. ``subject`` is who the tokens are for, when something verified says it.
     """
 
     access_token: Secret
@@ -119,6 +119,17 @@ class Tokens:
     extra: dict[str, Any]
     active_organization: str | None = None
     act_as: ActAs | None = None
+    access_token_subject: str | None = None
+
+    @property
+    def subject(self) -> str | None:
+        """The verified ID token's ``sub``, else the Log in as session's person, else the verified access token's
+        ``sub``; none when nothing verified names the person (an opaque access token without an ID token)."""
+        if self.id_token_claims is not None:
+            return self.id_token_claims.subject
+        if self.act_as is not None:
+            return self.act_as.subject
+        return self.access_token_subject
 
     @classmethod
     def from_response(cls, document: Any) -> Tokens:
@@ -147,6 +158,9 @@ class Tokens:
 
     def with_act_as(self, act_as: ActAs) -> Tokens:
         return dataclasses.replace(self, act_as=act_as)
+
+    def with_access_token_subject(self, subject: str) -> Tokens:
+        return dataclasses.replace(self, access_token_subject=subject)
 
     def expires_within(self, seconds: float) -> bool:
         """Whether the access token expires within ``seconds``: time to refresh it."""

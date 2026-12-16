@@ -39,6 +39,21 @@ redirect(return_to)  # always a path of this site
 Cookies: `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, the `__Host-` prefix. Refresh a session before it expires
 with `session.refreshed(client.refresh(session.refresh_token))`; at sign-out, `client.revoke(session.refresh_token)`.
 
+**The app may keep a small JSON value in the sealed session**: `session = session.with_app_data({"sign_in": id})`,
+read back as `session.app_data`. It is kept across renewals and never shown by `repr`; a value that is not JSON is a
+`ConfigurationError`, and so is a session too large for a cookie.
+
+## Organization access only
+
+An app that asks for no scope, `ClientConfig("my-app", scopes=())`, sends neither `scope` nor `nonce` and gets **no ID
+token**. When its access token is a JWT, the client verifies it as an Organization token of this issuer for this app
+(signature, `iss`, `exp`, `aud` `organization`, `client_id`, `sub`, and `org` the answer's `active_organization`)
+and `tokens.subject` is its `sub`; a JWT that fails, or that carries `act` or `sid` (written only in a Log in as
+token), is an `AccessTokenError`. An access token that is not a JWT stays unread and gives no subject.
+`tokens.subject` is otherwise the ID token's `sub`, or the person of a Log in as session; `WebSession.from_sign_in`
+needs one of the three. When the access token named the person, a renewal that names nobody is refused like one about
+another person.
+
 ## A native app
 
 ```python
@@ -99,6 +114,13 @@ from the source when the call is made, with a `ConfigurationError` and nothing s
 config = ClientConfig("my-app", header_source=lambda: {"Proxy-Authorization": f"Bearer {gate_token()}"})
 ```
 
+**Plain `http` is accepted only on this computer** (`127.0.0.1`, `::1`, `localhost`). To reach a dev issuer that runs
+in Docker on the same computer, run a relay that listens on `127.0.0.1` where the app runs and forwards to the issuer,
+such as `socat TCP-LISTEN:8100,fork,reuseaddr,bind=127.0.0.1 TCP:host.docker.internal:8100` in the app container's
+network namespace, and use `http://127.0.0.1:8100` as the issuer: it must be the `iss` the dev issuer writes. Or give
+the metadata, whose endpoints must then be on the loopback too. **The relay is for one machine only**: an issuer on
+another machine needs `https` (TLS), never a relay over a network.
+
 When the server reaches the issuer at an address of its own, give the issuer's metadata instead of discovering it:
 `Client.from_metadata(config, document)`. **The document is checked like a discovered one**: it must name the
 configured issuer, and no discovery call is made. It must also announce
@@ -123,9 +145,9 @@ error's message names only the code and the refusal.
 | `AuthorizationOptions` | `redirect_uri`, `scopes`, `prompt`, `login_hint`, `params`, `act_as_session` |
 | `CallbackParams` | `from_query(query)`, `from_url(url)`: a repeated parameter is refused |
 | `sign_in_with_browser`, `LoopbackListener` | the native flow (RFC 8252) |
-| `CookieSealer`, `WebSession`, `safe_return_to` | the web flow: AES-256-GCM sealed cookies, return paths of this site only; `WebSession.active_organization`, `act_as`, `has_ended()`, `revocation()` |
-| `Tokens`, `IdTokenClaims`, `UserInfo`, `ActAs`, `Secret` | results; `Secret` never shows its value in `repr` or `str` |
-| Errors | `MoonitoringAuthError` and its subclasses; `CallbackError.reason`, `IdTokenError.reason`, `ActAsError.reason` say why; `OAuthError.kind`, `TooManyRequestsError.retry_after` |
+| `CookieSealer`, `WebSession`, `safe_return_to` | the web flow: AES-256-GCM sealed cookies, return paths of this site only; `WebSession.active_organization`, `act_as`, `app_data`, `with_app_data(data)`, `has_ended()`, `revocation()` |
+| `Tokens`, `IdTokenClaims`, `UserInfo`, `ActAs`, `Secret` | results; `Tokens.subject` names the person when something verified says it; `Secret` never shows its value in `repr` or `str` |
+| Errors | `MoonitoringAuthError` and its subclasses; `CallbackError.reason`, `IdTokenError.reason`, `ActAsError.reason` say why; `AccessTokenError` for an access token that is not a valid Organization token; `OAuthError.kind`, `TooManyRequestsError.retry_after` |
 
 **What is refused**: a wrong or missing `state` (compared in constant time), a repeated parameter, an `iss` of another
 issuer or a missing one when the issuer announces it (RFC 9207), an ID token with another `nonce` or none, another
@@ -133,8 +155,9 @@ issuer or a missing one when the issuer announces it (RFC 9207), an ID token wit
 an unknown key, `none` or a shared secret, a discovery document of another issuer or with plain-http endpoints, and a
 return path to another site. For Log in as: a session id that is not a UUID, a Console address that is not https, an
 answer without the session or for another one, a person's sign-in answered with a session, and a session token with
-another signature, issuer, audience than `organization`, `org` than the answer's Organization, `sid` or `client_id`,
-without `act.sub`, or expired.
+another signature, issuer, audience than `organization`, `org` than the answer's Organization (both absent for a person
+with no Organization), `sid` or `client_id`, without `act.sub`, or expired. Without an ID token: an access token that
+is a JWT but not an Organization token of this issuer for this app, by the same rules.
 
 ## Development
 

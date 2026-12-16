@@ -1,10 +1,11 @@
 /** The server routes of the module on a real h3 server, against the fake issuer. */
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { createApp, createRouter, eventHandler, toNodeListener, useSession } from 'h3'
+import { createApp, createRouter, eventHandler, getQuery, readBody, toNodeListener, useSession } from 'h3'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { combineHeaders } from '../src/runtime/server/lib/client'
 import { createAuthHandlers, type AuthHandlers, type HandlerConfig } from '../src/runtime/server/lib/handlers'
+import accessTokens from '../../../testdata/access-tokens.json' with { type: 'json' }
 import headerNames from '../../../testdata/headers.json' with { type: 'json' }
 import {
   CLIENT_ID, CLIENT_SECRET, ORGANIZATION, OTHER_ORGANIZATION, SESSION, STAFF, startFakeIssuer, SUBJECT,
@@ -38,11 +39,17 @@ async function startApp(options: Partial<HandlerConfig> = {}) {
     .get('/auth/session', eventHandler(event => handlers.session(event)))
     .get('/api/token', eventHandler(async event => ({ token: await handlers.accessToken(event) })))
     .get('/api/session', eventHandler(async event => ({ session: await handlers.getSession(event) })))
+    .get('/api/app-data', eventHandler(async event => ({ data: await handlers.appData(event) })))
+    .post('/api/app-data', eventHandler(async (event) => {
+      await handlers.setAppData(event, (await readBody<{ data: unknown }>(event)).data)
+      return 'kept'
+    }))
     // A session sealed by version 0.1.0, which had no Organization and no Log in as.
     .get('/test/old-session', eventHandler(async (event) => {
       const session = await useSession(event, { name: 'moonitoring-session', password: PASSWORD, cookie: { secure: false } })
       await session.update({
         accessToken: 'access-0', refreshToken: 'refresh-0', expiresAt: Math.floor(Date.now() / 1000) + 900, user: { sub: SUBJECT },
+        ...(getQuery(event).complete === undefined ? {} : { subjectFromAccessToken: false }),
       })
       return 'sealed'
     }))
@@ -327,10 +334,15 @@ describe('the active Organization', () => {
     })
   })
 
-  it('opens a session sealed before the Organization existed', async () => {
+  it('does not open a session that does not say where its person came from', async () => {
     expect(await (await browse('/test/old-session')).text()).toBe('sealed')
+    expect(await session()).toEqual(SIGNED_OUT)
+    expect(await (await browse('/api/session')).json()).toEqual({ session: null })
+  })
+
+  it('opens a session with only the members it must have', async () => {
+    expect(await (await browse('/test/old-session?complete')).text()).toBe('sealed')
     expect(await session()).toEqual({ user: { sub: SUBJECT }, activeOrganization: null, actAs: null })
-    expect(await (await browse('/api/session')).json()).toEqual({ session: { user: { sub: SUBJECT }, activeOrganization: null, actAs: null } })
   })
 })
 
@@ -508,5 +520,234 @@ describe('the issuer behind a gate', () => {
   it('refuses metadata that names another issuer', async () => {
     await restart({ metadata: { issuer: 'https://evil.example', authorization_endpoint: 'https://evil.example/a', token_endpoint: 'https://evil.example/t' } })
     await expect(handlers.auth.metadata()).rejects.toMatchObject({ code: 'discovery' })
+  })
+})
+
+/** The claims of a case of `testdata/access-tokens.json`: the base with its members, `null` ones left out. */
+function claimsOf(changes: Record<string, unknown> = {}): Record<string, unknown> {
+  const now = Math.floor(Date.now() / 1000)
+  const fill = (value: unknown): unknown => {
+    if (value === '$issuer') return fake.issuer
+    if (value === '$client_id') return CLIENT_ID
+    if (value === '$session') return SESSION
+    if (value === '$null') return null
+    if (value === '$now') return now
+    const match = typeof value === 'string' ? /^\$now([+-])(\d+)$/.exec(value) : null
+    return match ? now + (match[1] === '+' ? 1 : -1) * Number(match[2]) : value
+  }
+  return Object.fromEntries(Object.entries({ ...accessTokens.base, ...changes })
+    .filter(([, value]) => value !== null).map(([name, value]) => [name, fill(value)]))
+}
+
+function setAppData(data: unknown) {
+  return browse('/api/app-data', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ data }) })
+}
+
+describe('Organization access only', () => {
+  beforeEach(async () => {
+    fake.knobs.idToken = 'none'
+    await restart({ scopes: [] })
+  })
+
+  it.each(accessTokens.cases.map(entry => [entry.name, entry] as const))('%s', async (_, entry) => {
+    const claims = claimsOf('claims' in entry ? entry.claims as Record<string, unknown> : {})
+    fake.knobs.accessToken = 'opaque' in entry ? entry.opaque : await fake.sign(claims, 'signed_by' in entry ? 'other' : 'issuer')
+    fake.knobs.activeOrganization = entry.active_organization ?? undefined
+    const login = await browse('/auth/login')
+    const query = new URL(login.headers.get('location')!).searchParams
+    expect(query.has('scope')).toBe(false)
+    expect(query.has('nonce')).toBe(false)
+    const callback = await browse(`/auth/callback?${fake.authorize(login.headers.get('location')!)}`)
+    if (entry.expect === 'subject') {
+      expect(callback.status).toBe(302)
+      expect(await session()).toEqual({ user: { sub: entry.subject }, activeOrganization: entry.active_organization, actAs: null })
+    }
+    else {
+      // An opaque token gives no subject, and a person's session needs one.
+      expect(callback.status).toBe(400)
+      expect(await errorCode(callback)).toBe(entry.expect === 'invalid' ? 'access_token_invalid' : undefined)
+      expect(await session()).toEqual(SIGNED_OUT)
+    }
+  })
+
+  const named = accessTokens.cases.map(entry => [entry.name, entry] as const)
+  type Entry = typeof accessTokens.cases[number]
+
+  /** The next token answer: the case's access token and active Organization. */
+  async function answerWith(entry: Entry) {
+    const claims = claimsOf('claims' in entry ? entry.claims as Record<string, unknown> : {})
+    fake.knobs.accessToken = 'opaque' in entry ? entry.opaque : await fake.sign(claims, 'signed_by' in entry ? 'other' : 'issuer')
+    fake.knobs.activeOrganization = entry.active_organization ?? undefined
+  }
+
+  /** A session from the first, good case, whose token is renewed at once. */
+  async function signedIn() {
+    fake.knobs.expiresIn = 30
+    await answerWith(accessTokens.cases[0]!)
+    expect((await signIn()).status).toBe(302)
+  }
+
+  // A renewal or a switch that names nobody (an opaque token) ends a session whose person came from the access token.
+  it.each(named)('at a renewal: %s', async (_, entry) => {
+    await signedIn()
+    await answerWith(entry)
+    const token = ((await (await browse('/api/token')).json()) as { token: string | null }).token
+    if (entry.expect === 'subject') {
+      expect(token).toBe(fake.knobs.accessToken)
+      expect((await session()).user).toEqual({ sub: entry.subject })
+    }
+    else {
+      expect(token).toBeNull()
+      expect(await session()).toEqual(SIGNED_OUT)
+    }
+  })
+
+  it.each(named)('at a switch: %s', async (_, entry) => {
+    await signedIn()
+    fake.knobs.expiresIn = 900
+    await answerWith(entry)
+    fake.knobs.fixedOrganization = true
+    const answer = await switchTo(OTHER_ORGANIZATION)
+    if (entry.expect === 'subject') {
+      expect(answer.status).toBe(200)
+      expect(await answer.json()).toEqual({ activeOrganization: entry.active_organization })
+    }
+    else {
+      expect(answer.status).toBe(401)
+      expect(await errorCode(answer)).toBe(entry.expect === 'invalid' ? 'access_token_invalid' : 'subject_mismatch')
+      expect(await session()).toEqual(SIGNED_OUT)
+    }
+  })
+
+  it.each(accessTokens.act_as_cases.map(entry => [entry.name, entry] as const))('through Log in as: %s', async (_, entry) => {
+    await restart({ scopes: [], actAsEndpoint: fake.actAsEndpoint })
+    fake.knobs.accessToken = await fake.sign(claimsOf(entry.claims as Record<string, unknown>))
+    fake.knobs.activeOrganization = entry.active_organization ?? undefined
+    const callback = await actAs()
+    if (entry.expect === 'act_as') {
+      expect(callback.status).toBe(302)
+      expect(await session()).toMatchObject({ user: { sub: SUBJECT }, activeOrganization: entry.active_organization, actAs: { actor: entry.actor } })
+    }
+    else {
+      expect(callback.status).toBe(400)
+      expect(await errorCode(callback)).toBe('act_as_invalid_token')
+    }
+  })
+
+  it.each([
+    ['an expired token', { exp: '$now-3600' }],
+    ['a token of another Organization', { org: OTHER_ORGANIZATION }],
+  ])('ends the session on a renewal or a switch answered with %s', async (_, changes) => {
+    await signedIn()
+    fake.knobs.accessToken = await fake.sign(claimsOf(changes))
+    expect(await (await browse('/api/token')).json()).toEqual({ token: null })
+    expect(await session()).toEqual(SIGNED_OUT)
+    await signedIn()
+    fake.knobs.expiresIn = 900
+    await answerWith(accessTokens.cases[0]!)
+    await browse('/api/token')
+    fake.knobs.accessToken = await fake.sign(claimsOf(changes))
+    fake.knobs.fixedOrganization = true
+    const answer = await switchTo(OTHER_ORGANIZATION)
+    expect(answer.status).toBe(401)
+    expect(await errorCode(answer)).toBe('access_token_invalid')
+    expect(await session()).toEqual(SIGNED_OUT)
+  })
+
+  it('ends the session when a renewal names another person', async () => {
+    fake.knobs.expiresIn = 30
+    fake.knobs.accessToken = await fake.sign(claimsOf())
+    await signIn()
+    fake.knobs.accessToken = await fake.sign(claimsOf({ sub: 'person-2' }))
+    expect(await (await browse('/api/token')).json()).toEqual({ token: null })
+    expect(await session()).toEqual(SIGNED_OUT)
+  })
+
+  it('opens a Log in as session for a person with no Organization', async () => {
+    await restart({ scopes: [], actAsEndpoint: fake.actAsEndpoint })
+    fake.knobs.actAs = 'no_organization'
+    const start = await browse(`/auth/act-as?session=${SESSION}`)
+    expect((await browse(`/auth/callback?${fake.authorizeActAs(start.headers.get('location')!)}`)).status).toBe(302)
+    expect(await session()).toMatchObject({ user: { sub: SUBJECT }, activeOrganization: null, actAs: { actor: STAFF } })
+  })
+})
+
+describe('the app\'s data', () => {
+  it('is kept in the session, across renewals, and never sent to the page', async () => {
+    fake.knobs.expiresIn = 30
+    await signIn()
+    expect(await (await browse('/api/app-data')).json()).toEqual({ data: null })
+    expect(await (await setAppData({ farm: 'farm-1', tabs: [1, 2] })).text()).toBe('kept')
+    const before = fake.knobs.refreshCounter
+    expect(((await (await browse('/api/token')).json()) as { token: string | null }).token).toBeTruthy()
+    expect(fake.knobs.refreshCounter).toBeGreaterThan(before)
+    expect(await (await browse('/api/app-data')).json()).toEqual({ data: { farm: 'farm-1', tabs: [1, 2] } })
+    expect(JSON.stringify(await session())).not.toContain('farm-1')
+    expect([...jar.values()].join(' ')).not.toContain('farm-1')
+  })
+
+  it('needs somebody signed in', async () => {
+    expect((await setAppData({ a: 1 })).status).toBe(401)
+    expect(await (await browse('/api/app-data')).json()).toEqual({ data: null })
+  })
+
+  it('is cleared by null, by a new sign-in and by sign-out', async () => {
+    await signIn()
+    await setAppData({ a: 1 })
+    await setAppData(null)
+    expect(await (await browse('/api/app-data')).json()).toEqual({ data: null })
+    await setAppData({ a: 2 })
+    await signIn()
+    expect(await (await browse('/api/app-data')).json()).toEqual({ data: null })
+    await setAppData({ a: 3 })
+    await browse('/auth/logout', { method: 'POST', headers: SAME_SITE })
+    await signIn()
+    expect(await (await browse('/api/app-data')).json()).toEqual({ data: null })
+  })
+
+  it('refuses data too large for the cookie, and keeps what it had', async () => {
+    await signIn()
+    await setAppData({ a: 1 })
+    expect((await setAppData({ big: 'x'.repeat(5000) })).status).toBe(500)
+    expect(await (await browse('/api/app-data')).json()).toEqual({ data: { a: 1 } })
+  })
+
+  it('has no app data in a session that never set it', async () => {
+    await browse('/test/old-session?complete')
+    expect(await (await browse('/api/app-data')).json()).toEqual({ data: null })
+  })
+})
+
+describe('a renewal that names nobody', () => {
+  it('is accepted for a session whose person came from the ID token', async () => {
+    fake.knobs.expiresIn = 30
+    await signIn()
+    fake.knobs.idToken = 'none'
+    fake.knobs.accessToken = 'an-opaque-token'
+    expect(await (await browse('/api/token')).json()).toEqual({ token: 'an-opaque-token' })
+    expect((await session()).user).toMatchObject({ sub: SUBJECT })
+  })
+
+  it('ends a session that does not say where its person came from, at a switch too', async () => {
+    await browse('/test/old-session')
+    expect((await switchTo(OTHER_ORGANIZATION)).status).toBe(401)
+    expect(await session()).toEqual(SIGNED_OUT)
+  })
+})
+
+describe('the size of the session', () => {
+  it('ends a session that a renewal makes too large for its cookie, loudly', async () => {
+    fake.knobs.expiresIn = 30
+    await signIn()
+    fake.knobs.accessToken = 'x'.repeat(4000)
+    expect((await browse('/api/token')).status).toBe(500)
+    expect(await session()).toEqual(SIGNED_OUT)
+  })
+
+  it('ends a session that a switch makes too large', async () => {
+    await signIn()
+    fake.knobs.accessToken = 'x'.repeat(4000)
+    expect((await switchTo(OTHER_ORGANIZATION)).status).toBe(500)
+    expect(await session()).toEqual(SIGNED_OUT)
   })
 })

@@ -51,7 +51,12 @@ class Fake:
     hints: list[str] = dataclasses.field(default_factory=list)
     codes: dict[str, tuple[str, str | None, str, str | None]] = dataclasses.field(default_factory=dict)
     # The Organizations, and the knobs of the typed refusals.
-    organization: str = ORGANIZATION
+    organization: str | None = ORGANIZATION
+    # A case of testdata/access-tokens.json: the access token of every answer, with no ID token.
+    access_token_case: dict[str, Any] | None = None
+    # A case of ``act_as_cases``: the token and ``active_organization`` of the Log in as answer.
+    act_as_case: dict[str, Any] | None = None
+    jwks_down: bool = False
     refuse_switch: bool = False
     retry_after: str | None = None
     canned: tuple[int, dict[str, str], bytes] | None = None
@@ -108,6 +113,8 @@ class Fake:
             return httpx.Response(200, json=self.metadata()) if self.openid_document else httpx.Response(404)
         if path == "/.well-known/oauth-authorization-server":
             return httpx.Response(200, json=self.metadata())
+        if path == "/jwks" and self.jwks_down:
+            return httpx.Response(503)
         if path == "/jwks":
             return httpx.Response(200, json={"keys": [ISSUER_JWK]})
         if path == "/token" and self.redirect_token:
@@ -201,6 +208,12 @@ class Fake:
         id_token = self.make_id_token(nonce)
         if id_token is not None:
             answer["id_token"] = id_token
+        if self.access_token_case is not None:
+            answer.pop("id_token", None)
+            answer["access_token"] = fixture_access_token(self.access_token_case)
+            answer["active_organization"] = self.access_token_case["active_organization"]
+        if answer["active_organization"] is None:
+            del answer["active_organization"]
         if self.person_act_as:
             answer["act_as"] = {"session": SESSION, "ends_at": "2026-12-16T18:00:00Z"}
         return httpx.Response(200, json=answer)
@@ -212,9 +225,14 @@ class Fake:
             "access_token": self.make_act_as_token(session),
             "token_type": "Bearer",
             "expires_in": 900,
-            "active_organization": self.organization,
+            **({} if self.organization is None else {"active_organization": self.organization}),
             "act_as": {"session": OTHER_ORGANIZATION if mode == "other_session" else session, "ends_at": "later"},
         }
+        if self.act_as_case is not None:
+            answer["access_token"] = fixture_access_token(self.act_as_case, session)
+            answer.pop("active_organization", None)
+            if self.act_as_case["active_organization"] is not None:
+                answer["active_organization"] = self.act_as_case["active_organization"]
         if mode == "no_act_as":
             del answer["act_as"]
         return httpx.Response(200, json=answer)
@@ -244,8 +262,13 @@ class Fake:
             "two_audiences": {"aud": ["organization", "another-app"]},
             "audience_list": {"aud": ["organization"]},
             "wrong_org": {"org": OTHER_ORGANIZATION},
+            "org_without_active_organization": {"org": ORGANIZATION},
         }
         claims.update(changes.get(mode, {}))
+        if claims["org"] is None:
+            del claims["org"]
+        if mode == "active_organization_without_org":
+            del claims["org"]
         if mode == "no_act":
             del claims["act"]
         key = OTHER_KEY if mode == "other_key" else ISSUER_KEY
@@ -288,6 +311,36 @@ class Fake:
             body = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
             return f"{header}.{body}."
         return jwt.encode(claims, ISSUER_KEY, algorithm="ES256", headers={"kid": "issuer-key"})
+
+
+ACCESS_TOKENS: dict[str, Any] = json.loads((TESTDATA / "access-tokens.json").read_text(encoding="utf-8"))
+
+
+def fixture_access_token(case: dict[str, Any], session: str | None = None) -> str:
+    """The access token of a case of testdata/access-tokens.json, as its description says to build it."""
+    if "opaque" in case:
+        opaque: str = case["opaque"]
+        return opaque
+    now = int(time.time())
+
+    def value(raw: Any) -> Any:
+        if raw == "$issuer":
+            return ISSUER
+        if raw == "$client_id":
+            return CLIENT_ID
+        if raw == "$session":
+            return session
+        if raw == "$null":
+            return None
+        if isinstance(raw, str) and raw.startswith("$now"):
+            return now + int(raw[4:] or 0)
+        return raw
+
+    merged = {**ACCESS_TOKENS["base"], **case["claims"]}
+    # A member set to null is left out; one set to "$null" is written as JSON null.
+    claims = {name: value(raw) for name, raw in merged.items() if raw is not None}
+    key = OTHER_KEY if case.get("signed_by") == "other" else ISSUER_KEY
+    return jwt.encode(claims, key, algorithm="ES256", headers={"kid": "issuer-key"})
 
 
 def error(code: str) -> httpx.Response:

@@ -46,7 +46,10 @@ class WebSession:
     """A signed-in person's session on a web app's server. Immutable; never shown by ``repr``.
 
     ``active_organization`` is the Organization it works in. ``act_as`` is set for a Log in as session: a staff member
-    acting as ``subject`` until ``act_as.ends_at``, with no refresh token, never renewed."""
+    acting as ``subject`` until ``act_as.ends_at``, with no refresh token, never renewed. ``app_data`` is the app's own
+    small JSON value, kept in the sealed session and across renewals; set it with :meth:`with_app_data`.
+    ``subject_from_access_token`` says the person was named by the access token (no ID token, not Log in as): a
+    renewal must then name the same person again."""
 
     access_token: Secret
     refresh_token: Secret | None
@@ -56,36 +59,42 @@ class WebSession:
     email: str | None
     active_organization: str | None = None
     act_as: ActAs | None = None
+    app_data: Any = None
+    subject_from_access_token: bool = False
 
     @classmethod
     def from_sign_in(cls, tokens: Tokens) -> WebSession:
-        """The session of a finished sign-in: a person's, whose tokens carry a verified ID token, or a Log in as
-        session, whose tokens carry a verified ``act_as``."""
+        """The session of a finished sign-in, for the tokens' verified ``subject``: from the ID token, the Log in as
+        session or the access token. Name and e-mail come from the ID token only."""
         act_as = tokens.act_as
         if act_as is not None:
             expires_at = act_as.ends_at if tokens.expires_at is None else min(tokens.expires_at, act_as.ends_at)
             return cls(
                 tokens.access_token, None, expires_at, act_as.subject, None, None, tokens.active_organization, act_as
             )
-        claims = tokens.id_token_claims
-        if claims is None:
+        subject, claims = tokens.subject, tokens.id_token_claims
+        if subject is None:
             raise IdTokenError(IdTokenReason.MISSING)
         return cls(
             tokens.access_token,
             tokens.refresh_token,
             tokens.expires_at,
-            claims.subject,
-            claims.name,
-            claims.email,
+            subject,
+            claims.name if claims else None,
+            claims.email if claims else None,
             tokens.active_organization,
+            subject_from_access_token=claims is None,
         )
 
     def refreshed(self, tokens: Tokens) -> WebSession:
         """The same person with the tokens of a refresh or an Organization switch; refused when its ID token names
-        another person, and for a Log in as session, which is never renewed."""
+        another person (or names nobody, when the access token named the person), and for a Log in as session, which
+        is never renewed. ``app_data`` is kept."""
         if self.act_as is not None:
             raise ActAsError(ActAsReason.ENDED)
-        if tokens.id_token_claims is not None and tokens.id_token_claims.subject != self.subject:
+        if tokens.subject is None and self.subject_from_access_token:
+            raise IdTokenError(IdTokenReason.SUBJECT_MISMATCH)
+        if tokens.subject is not None and tokens.subject != self.subject:
             raise IdTokenError(IdTokenReason.SUBJECT_MISMATCH)
         return dataclasses.replace(
             self,
@@ -94,6 +103,16 @@ class WebSession:
             expires_at=tokens.expires_at,
             active_organization=tokens.active_organization,
         )
+
+    def with_app_data(self, data: Any) -> WebSession:
+        """A copy of the session holding ``data``, which must be JSON (``None`` clears it). Keep it small: the sealed
+        session must still fit in a cookie."""
+        try:
+            kept = json.loads(json.dumps(data, allow_nan=False))
+        except (TypeError, ValueError, RecursionError):
+            # The value stays out of the error: it may be private to the app.
+            raise ConfigurationError("the app data is not JSON") from None
+        return dataclasses.replace(self, app_data=kept)
 
     def needs_refresh(self, margin: float = 60.0) -> bool:
         return self.expires_at is not None and time.time() + margin >= self.expires_at
@@ -178,6 +197,8 @@ class CookieSealer:
                 "email": session.email,
                 "active_organization": session.active_organization,
                 "act_as": _act_as_member(session.act_as),
+                "app_data": session.app_data,
+                "subject_from_access_token": session.subject_from_access_token,
             },
             _SESSION,
         )
@@ -188,7 +209,11 @@ class CookieSealer:
             return None
         try:
             refresh, organization = opened.get("refresh_token"), opened.get("active_organization")
-            if organization is not None and not isinstance(organization, str):
+            # Required: a session sealed without it does not open, and the person signs in again.
+            from_access_token = opened["subject_from_access_token"]
+            if (organization is not None and not isinstance(organization, str)) or not isinstance(
+                from_access_token, bool
+            ):
                 return None
             return WebSession(
                 Secret(opened["access_token"]),
@@ -199,6 +224,8 @@ class CookieSealer:
                 opened.get("email"),
                 organization,
                 _act_as_of(opened.get("act_as"), opened["subject"]),
+                opened.get("app_data"),
+                from_access_token,
             )
         except (KeyError, TypeError, ValueError):
             return None
