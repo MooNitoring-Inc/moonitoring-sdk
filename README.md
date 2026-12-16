@@ -17,6 +17,20 @@ revocation**, **ID token verification** against the issuer's keys, **userinfo**,
 loopback on `127.0.0.1` and the system browser, and the **sign-in of a web app's server** with the session in a sealed,
 HttpOnly cookie and return paths restricted to the app's own site.
 
+They also share what MooNitoring adds to the standards:
+
+- **the active Organization** of the tokens, and the **switch** to another of the person's Organizations (a refresh
+  with `organization_id`); the web session keeps it;
+- **the issuer's refusals as typed errors**: the RFC 6749 `error` and `error_description`, a normalized kind, and
+  MooNitoring's `refusal` and `reason` when an Organization does not admit the app (`organization_not_admitted`), the
+  same for every package ([`testdata/refusals.json`](testdata/refusals.json)), and the `Retry-After` of a `429`;
+- **Log in as**, for the first-party web apps MooNitoring launches: a member of staff signs in as a person for a
+  session of at most 30 minutes, whose code comes from the Console, whose token is verified and never renewed, and
+  which the web session marks with who is acting;
+- **a header source**, called before every call to the issuer, for a gate whose credential expires, such as the
+  Identity-Aware Proxy in front of stage, and **metadata the app keeps itself**, for a server that reaches the
+  issuer's endpoints at an address of its own.
+
 ## Quickstart
 
 Register your app first to get its client id (and, for a web app's server, its secret).
@@ -79,8 +93,9 @@ const { user, loggedIn, login, logout } = useMoonitoringUser()
 
 **Production is the default**: `https://access.moonitoring.com`. Stage, `https://stage-access.moonitoring.com`, is
 used only when you name it (`Environment::Stage`, `Environment.STAGE`, `environment: 'stage'`), so nobody reaches it
-by mistake. Stage's hosts admit only MooNitoring's testers; every package can add the header your access to stage
-needs. Any other issuer (your own test server) is accepted if it is `https`, or `http` on a loopback address.
+by mistake. Stage's hosts admit only MooNitoring's testers; every package adds the header your access to stage needs,
+fixed or made again before every call (a header source), since a proxy's ID token expires within the hour. Any other
+issuer (your own test server) is accepted if it is `https`, or `http` on a loopback address.
 
 ## Development
 
