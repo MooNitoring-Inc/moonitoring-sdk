@@ -76,7 +76,9 @@ export function createMoonitoringAuth(config: AuthConfig, fetcher?: Fetch): Moon
 
 /**
  * The static headers of the runtime config with the app's own (from `configureMoonitoringAuth`): the app's win on the
- * same name, and a header source among them is asked for each call.
+ * same name, and a header source among them is asked for each call. The core refuses, in both, a header it sets
+ * itself (`Authorization`, `Host`, `Content-Length`, `Content-Type`): fixed ones when the client is made, the ones of
+ * a source on each call, before anything is sent.
  */
 export function combineHeaders(fixed: Record<string, string> = {}, extra?: Record<string, string> | HeaderSource): Record<string, string> | HeaderSource {
   if (!extra) return fixed

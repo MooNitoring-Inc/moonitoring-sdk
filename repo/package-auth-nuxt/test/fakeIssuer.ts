@@ -25,7 +25,8 @@ export const STAFF = 'staff-1'
 
 /** How the answer to a Log in as code is wrong. */
 export type ActAsMode
-  = | 'good' | 'wrong_sid' | 'no_act' | 'wrong_client' | 'expired' | 'other_key' | 'no_act_as'
+  = | 'good' | 'wrong_sid' | 'no_act' | 'wrong_client' | 'expired' | 'other_key' | 'no_act_as' | 'wrong_aud' | 'wrong_org'
+    | 'wrong_iss'
 
 export type IdTokenMode
   = | 'good' | 'none' | 'wrong_nonce' | 'no_nonce' | 'wrong_audience' | 'many_audiences' | 'wrong_issuer'
@@ -162,6 +163,9 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
     if (mode === 'no_act') delete claims.act
     if (mode === 'wrong_client') claims.client_id = 'another-app'
     if (mode === 'expired') claims.exp = now - 3600
+    if (mode === 'wrong_aud') claims.aud = CLIENT_ID
+    if (mode === 'wrong_org') claims.org = OTHER_ORGANIZATION
+    if (mode === 'wrong_iss') claims.iss = 'https://evil.example'
     const key = await importPKCS8(mode === 'other_key' ? OTHER_KEY : ISSUER_KEY, 'ES256')
     return new SignJWT(claims).setProtectedHeader({ alg: 'ES256', kid: 'issuer-key', typ: 'at+jwt' }).sign(key)
   }

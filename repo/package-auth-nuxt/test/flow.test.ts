@@ -3,7 +3,9 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { createApp, createRouter, eventHandler, toNodeListener, useSession } from 'h3'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { combineHeaders } from '../src/runtime/server/lib/client'
 import { createAuthHandlers, type AuthHandlers, type HandlerConfig } from '../src/runtime/server/lib/handlers'
+import headerNames from '../../../testdata/headers.json' with { type: 'json' }
 import {
   CLIENT_ID, CLIENT_SECRET, ORGANIZATION, OTHER_ORGANIZATION, SESSION, STAFF, startFakeIssuer, SUBJECT,
   type ActAsMode, type FakeIssuer, type IdTokenMode,
@@ -393,12 +395,39 @@ describe('Log in as', () => {
     ['wrong_client', 'act_as_invalid_token'],
     ['expired', 'act_as_invalid_token'],
     ['other_key', 'act_as_invalid_token'],
+    ['wrong_aud', 'act_as_invalid_token'],
+    ['wrong_org', 'act_as_invalid_token'],
+    ['wrong_iss', 'act_as_invalid_token'],
   ])('refuses an answer: %s', async (mode, code) => {
     fake.knobs.actAs = mode
     const response = await actAs()
     expect(response.status).toBe(400)
     expect(await errorCode(response)).toBe(code)
     expect(await session()).toEqual(SIGNED_OUT)
+  })
+
+  it('revokes the refresh token of the person\'s session it replaces', async () => {
+    fake.knobs.expiresIn = 30
+    await signIn()
+    await browse('/api/token')
+    await actAs()
+    expect(fake.knobs.revoked).toEqual(['refresh-1'])
+    expect(fake.knobs.revocationHints).toEqual(['refresh_token'])
+    expect((await session()).actAs).toMatchObject({ actor: STAFF })
+    // Nothing of the person's session is left: sign-out revokes the Log in as access token alone.
+    await browse('/auth/logout', { method: 'POST', headers: SAME_SITE })
+    expect(fake.knobs.revocationHints).toEqual(['refresh_token', 'access_token'])
+  })
+
+  it('revokes the access token of the Log in as session a sign-in replaces', async () => {
+    await actAs()
+    const token = ((await (await browse('/api/token')).json()) as { token: string }).token
+    await actAs()
+    expect((await signIn()).status).toBe(302)
+    expect(fake.knobs.revoked).toEqual([token, expect.any(String)])
+    expect(fake.knobs.revoked[1]).not.toBe(token)
+    expect(fake.knobs.revocationHints).toEqual(['access_token', 'access_token'])
+    expect((await session()).actAs).toBeNull()
   })
 
   it('refuses a Log in as answer to a person\'s sign-in', async () => {
@@ -420,6 +449,41 @@ describe('the issuer behind a gate', () => {
       expect(seen.some(call => call.path === path && call.value?.startsWith('gate-'))).toBe(true)
     }
     expect(new Set(seen.map(call => call.value)).size).toBe(seen.length)
+  })
+
+  it.each(headerNames.refused)('refuses the fixed header %s', (name) => {
+    expect(() => createAuthHandlers({
+      clientId: CLIENT_ID, issuer: fake.issuer, redirectUri: 'http://127.0.0.1/auth/callback', sessionPassword: PASSWORD, headers: { [name]: 'v' },
+    })).toThrow(expect.objectContaining({ code: 'configuration', message: expect.stringContaining('Proxy-Authorization') }))
+  })
+
+  it.each(headerNames.refused)('refuses the header %s through configureMoonitoringAuth, fixed or from a source, sending nothing', async (name) => {
+    for (const headers of [combineHeaders({ [name]: 'v' }, () => ({})), combineHeaders({}, () => ({ [name]: 'v' }))]) {
+      await restart({ headers })
+      await expect(handlers.auth.metadata()).rejects.toMatchObject({ code: 'configuration' })
+    }
+    expect(fake.knobs.gateSeen).toEqual([])
+  })
+
+  it.each(headerNames.accepted)('sends the header %s, fixed or from a source', async (name) => {
+    await restart({ headers: { [name]: 'fixed' } })
+    await handlers.auth.metadata()
+    await restart({ headers: combineHeaders({}, () => ({ [name]: 'source' })) })
+    await handlers.auth.metadata()
+    expect(fake.knobs.gateSeen).toHaveLength(2)
+  })
+
+  it('lets a source header replace a fixed one of the same name', async () => {
+    await restart({ headers: combineHeaders({ 'x-gate': 'fixed' }, () => ({ 'X-Gate': 'source' })) })
+    await signIn()
+    expect(fake.knobs.gateSeen.length).toBeGreaterThan(2)
+    expect(fake.knobs.gateSeen.every(call => call.value === 'source')).toBe(true)
+  })
+
+  it('refuses given metadata that does not announce the iss of the callback', async () => {
+    const issuer = fake.issuer
+    await restart({ metadata: { issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token` } })
+    await expect(handlers.auth.metadata()).rejects.toMatchObject({ code: 'discovery' })
   })
 
   it('takes the issuer\'s metadata from the configuration, without a discovery call', async () => {

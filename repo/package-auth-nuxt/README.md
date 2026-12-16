@@ -70,11 +70,13 @@ export default defineEventHandler(async (event) => {
 | `GET /auth/session` | `{ user, activeOrganization, actAs }` for the pages: `sub`, `name`, `email`, `picture`, the Organization, `{ actor, endsAt }`; never a token |
 
 Cookies are `HttpOnly`, `SameSite=Lax`, `Secure` outside `nuxt dev`. A refused renewal (revoked, expired) ends the
-session. A cookie sealed by an earlier version still opens.
+session. A cookie sealed by an earlier version still opens. **A new sign-in replaces the session this browser had**:
+its token is revoked first (the refresh token of a person's session, the access token of a Log in as one).
 
 ## Organizations
 
 **The session works in one Organization**: `activeOrganization`, `null` when the person has several and chose none.
+Its id is a UUID; anything else the issuer sends is dropped.
 A renewal keeps the Organization of the latest answer. `switchOrganization(id)` posts to `/auth/organization`: a
 switch the issuer refuses answers 403 with `data: { code, oauthError, refusal, reason }` and **the session stays as
 it was**. A renewal refused with `organization_not_admitted` revokes the refresh token and ends the session.
@@ -109,8 +111,11 @@ export default defineNitroPlugin(() => {
 ```
 
 `headers` is asked before every call to the issuer and wins over the runtime config's `headers` of the same name.
+`Authorization`, `Host`, `Content-Length` and `Content-Type` are refused in both: a gate's credential goes in
+`Proxy-Authorization`.
 **`metadata` in the runtime config gives the issuer's metadata instead of discovering it**, for a server that reaches
-the issuer at an address of its own: it is checked like a discovered document and no discovery call is made.
+the issuer at an address of its own: it is checked like a discovered document, must announce
+`authorization_response_iss_parameter_supported: true`, and no discovery call is made.
 
 ## Layout
 

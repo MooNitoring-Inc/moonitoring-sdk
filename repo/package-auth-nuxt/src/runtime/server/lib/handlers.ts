@@ -32,6 +32,19 @@ interface SessionData {
   actAs?: { session: string, actor: string, endsAt: number }
 }
 
+/**
+ * Every member of the session, unset: h3 merges an update into the session the request's cookie holds, even after a
+ * `clear()`, so a new session names every member to leave nothing of the one it replaces.
+ */
+const NO_SESSION: { [K in keyof Required<SessionData>]: undefined } = {
+  accessToken: undefined,
+  refreshToken: undefined,
+  expiresAt: undefined,
+  user: undefined,
+  activeOrganization: undefined,
+  actAs: undefined,
+}
+
 interface SignInData {
   pending?: PendingAuthorization
   returnTo?: string
@@ -224,10 +237,15 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
         throw error
       }
       const session = await sessionOf(event)
+      // A session this browser had is replaced: its token is revoked first, so it cannot outlive it.
+      const previous = session.data
+      if (previous.actAs && previous.accessToken) await revokeQuietly(previous.accessToken, 'access_token')
+      else if (!previous.actAs && previous.refreshToken) await revokeQuietly(previous.refreshToken, 'refresh_token')
       if (tokens.actAs) {
         const { session: id, subject, actor, endsAt } = tokens.actAs
         await session.clear()
         await session.update({
+          ...NO_SESSION,
           accessToken: tokens.accessToken,
           expiresAt: Math.min(tokens.expiresAt ?? endsAt, endsAt),
           actAs: { session: id, actor, endsAt },
@@ -241,6 +259,7 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
       if (!claims) throw createError({ statusCode: 400, statusMessage: 'The sign-in could not be completed.' })
       await session.clear()
       await session.update({
+        ...NO_SESSION,
         accessToken: tokens.accessToken,
         refreshToken: tokens.refreshToken,
         expiresAt: tokens.expiresAt,
