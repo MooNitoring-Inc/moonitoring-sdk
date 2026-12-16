@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
 import pytest
 
-from conftest import ISSUER, ORGANIZATION, OTHER_ORGANIZATION, SUBJECT, Fake
+from conftest import ISSUER, ORGANIZATION, OTHER_ORGANIZATION, SUBJECT, TESTDATA, Fake
 from moonitoring_auth import (
     CallbackParams,
     Client,
@@ -17,9 +18,13 @@ from moonitoring_auth import (
     OAuthError,
     OAuthErrorKind,
     Secret,
+    StatusError,
     Tokens,
     WebSession,
 )
+
+IDS: dict[str, Any] = json.loads((TESTDATA / "organization-ids.json").read_text(encoding="utf-8"))
+HEADERS: dict[str, Any] = json.loads((TESTDATA / "headers.json").read_text(encoding="utf-8"))
 
 
 def signed_in(fake: Fake, client: Client) -> Tokens:
@@ -58,12 +63,28 @@ def test_a_refused_switch_is_typed_and_keeps_the_session(fake: Fake) -> None:
     assert client.refresh(session.refresh_token).active_organization == ORGANIZATION
 
 
-@pytest.mark.parametrize("organization", ["", "not-a-uuid", ORGANIZATION.replace("-", "x"), ORGANIZATION + "0"])
+@pytest.mark.parametrize("organization", IDS["invalid"])
 def test_an_organization_id_that_is_not_a_uuid_is_never_sent(fake: Fake, organization: str) -> None:
     client = fake.client()
     with pytest.raises(ConfigurationError):
         client.switch_organization(Secret("refresh-0"), organization)
     assert fake.token_calls == 0
+
+
+@pytest.mark.parametrize("organization", IDS["valid"])
+def test_a_uuid_in_either_case_is_switched_to(fake: Fake, organization: str) -> None:
+    switched = fake.client().switch_organization(Secret("refresh-0"), organization)
+    assert switched.active_organization == organization
+
+
+@pytest.mark.parametrize(
+    ("organization", "kept"), [(id, True) for id in IDS["valid"]] + [(id, False) for id in IDS["invalid"]]
+)
+def test_an_active_organization_that_is_not_a_uuid_is_dropped(fake: Fake, organization: str, kept: bool) -> None:
+    fake.organization = organization
+    tokens = signed_in(fake, fake.client())
+    assert tokens.active_organization == (organization if kept else None)
+    assert "active_organization" not in tokens.extra
 
 
 def test_a_web_session_follows_the_latest_organization(fake: Fake) -> None:
@@ -97,6 +118,52 @@ def test_the_header_source_is_called_before_every_call(fake: Fake) -> None:
     paths = [path for path, _ in fake.gates]
     assert paths == ["/.well-known/openid-configuration", "/token", "/jwks", "/userinfo", "/revoke"]
     assert [gate for _, gate in fake.gates] == [f"gate-{n}" for n in range(1, 6)]
+
+
+def test_a_source_header_replaces_a_fixed_one_of_the_same_name(fake: Fake) -> None:
+    signed_in(fake, fake.client(headers=(("X-Gate", Secret("fixed")),), header_source=lambda: {"x-gate": "source"}))
+    # Both would reach the fake joined as "fixed, source".
+    assert {gate for _, gate in fake.gates} == {"source"}
+
+
+@pytest.mark.parametrize("name", HEADERS["refused"])
+def test_a_header_the_client_sets_itself_is_refused_fixed_or_from_the_source(fake: Fake, name: str) -> None:
+    with pytest.raises(ConfigurationError) as fixed:
+        fake.client(headers=((name, Secret("x")),))
+    assert "Proxy-Authorization" in str(fixed.value)
+    with pytest.raises(ConfigurationError):
+        Client.from_metadata(fake.config(headers=((name, Secret("x")),)), fake.metadata())
+    with pytest.raises(ConfigurationError) as sourced:
+        fake.client(header_source=lambda: {name: "x"})
+    assert "Proxy-Authorization" in str(sourced.value)
+    assert fake.gates == []
+
+
+@pytest.mark.parametrize("name", HEADERS["accepted"])
+def test_a_gate_header_is_accepted_fixed_or_from_the_source(fake: Fake, name: str) -> None:
+    signed_in(fake, fake.client(headers=((name, Secret("fixed")),)))
+    signed_in(fake, fake.client(header_source=lambda: {name: "source"}))
+    assert len(fake.gates) == 6
+
+
+def test_a_redirect_is_never_followed_even_by_a_client_that_would(fake: Fake) -> None:
+    http = httpx.Client(transport=fake.transport(), follow_redirects=True)
+    client = Client.discover(fake.config(), http_client=http)
+    fake.redirect_token = True
+    with pytest.raises(StatusError) as refused:
+        client.refresh(Secret("refresh-0"))
+    assert refused.value.status == 302 and not fake.followed
+
+
+def test_given_metadata_must_announce_the_iss_parameter(fake: Fake) -> None:
+    document = {**fake.metadata(), "authorization_response_iss_parameter_supported": False}
+    with pytest.raises(DiscoveryError):
+        Client.from_metadata(fake.config(), document)
+    del document["authorization_response_iss_parameter_supported"]
+    with pytest.raises(DiscoveryError):
+        Client.from_metadata(fake.config(), document)
+    fake.iss_supported = False
+    assert not fake.client().metadata.authorization_response_iss_parameter_supported
 
 
 def test_an_error_of_the_header_source_reaches_the_caller(fake: Fake) -> None:

@@ -6,6 +6,7 @@ import dataclasses
 import time
 from typing import Any
 
+from ._checks import looks_like_uuid
 from .errors import InvalidResponseError
 from .secret import Secret
 
@@ -105,7 +106,8 @@ class Tokens:
 
     Keep ``refresh_token`` where only this application reads it: the operating system's credential store, or the
     server's session. ``active_organization`` is the Organization the tokens work in, none when the person has several
-    and chose none. ``act_as`` is set for a Log in as session, whose answer has no refresh token and no ID token.
+    and chose none (an id that is not a UUID is dropped). ``act_as`` is set for a Log in as session, whose answer has
+    no refresh token and no ID token.
     """
 
     access_token: Secret
@@ -137,7 +139,7 @@ class Tokens:
             scope=document.get("scope"),
             id_token_claims=None,
             extra={key: value for key, value in document.items() if key not in _KNOWN},
-            active_organization=organization if isinstance(organization, str) and organization else None,
+            active_organization=organization if looks_like_uuid(organization) else None,
         )
 
     def with_claims(self, claims: IdTokenClaims) -> Tokens:

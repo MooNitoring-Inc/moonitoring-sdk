@@ -61,6 +61,9 @@ class Fake:
     # Log in as: how the session's token or answer is spoiled, and a person's answer with ``act_as``.
     act_as_token: str = "good"
     person_act_as: bool = False
+    # The token endpoint answers with a redirect to a page that would give tokens.
+    redirect_token: bool = False
+    followed: bool = False
 
     def config(self, **overrides: Any) -> ClientConfig:
         return ClientConfig(CLIENT_ID, issuer=Issuer(ISSUER), redirect_uri=REDIRECT, **overrides)
@@ -107,6 +110,11 @@ class Fake:
             return httpx.Response(200, json=self.metadata())
         if path == "/jwks":
             return httpx.Response(200, json={"keys": [ISSUER_JWK]})
+        if path == "/token" and self.redirect_token:
+            return httpx.Response(302, headers={"location": f"{ISSUER}/elsewhere"})
+        if path == "/elsewhere":
+            self.followed = True
+            return httpx.Response(200, json={"access_token": "stolen", "token_type": "Bearer"})
         if path == "/token":
             return self.token(request)
         if path == "/userinfo":
@@ -232,6 +240,10 @@ class Fake:
             "expired": {"exp": now - 3600},
             "no_actor": {"act": {"sub": ""}},
             "wrong_issuer": {"iss": "https://evil.example"},
+            "wrong_aud": {"aud": "another-app"},
+            "two_audiences": {"aud": ["organization", "another-app"]},
+            "audience_list": {"aud": ["organization"]},
+            "wrong_org": {"org": OTHER_ORGANIZATION},
         }
         claims.update(changes.get(mode, {}))
         if mode == "no_act":

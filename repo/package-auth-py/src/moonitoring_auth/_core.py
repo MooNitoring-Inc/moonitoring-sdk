@@ -11,7 +11,8 @@ from urllib.parse import quote_plus
 
 import httpx
 
-from .act_as import announced_session, check_config, looks_like_uuid
+from ._checks import looks_like_uuid, refuse_reserved_header
+from .act_as import announced_session, check_act_as_endpoint
 from .authorization import (
     AuthorizationOptions,
     AuthorizationRequest,
@@ -26,6 +27,7 @@ from .errors import (
     ActAsError,
     ActAsReason,
     ConfigurationError,
+    DiscoveryError,
     IdTokenError,
     IdTokenReason,
     InvalidResponseError,
@@ -64,15 +66,33 @@ def base_headers(config: ClientConfig) -> dict[str, str]:
     return headers
 
 
+def check_config(config: ClientConfig) -> None:
+    """Refuses, before anything is sent, a fixed header the client sets itself and an unsafe ``act_as_endpoint``."""
+    for name, _ in config.headers:
+        refuse_reserved_header(name)
+    check_act_as_endpoint(config)
+
+
+def given_metadata(config: ClientConfig, document: object) -> ProviderMetadata:
+    """The issuer's metadata given by the application: checked like a discovered document, and it must announce the
+    ``iss`` of RFC 9207, since nothing proves it is the issuer's own."""
+    given = dict(document) if isinstance(document, Mapping) else document
+    metadata = ProviderMetadata.from_document(given, config.resolved_issuer)
+    if not metadata.authorization_response_iss_parameter_supported:
+        raise DiscoveryError("the given metadata does not announce authorization_response_iss_parameter_supported")
+    return metadata
+
+
 def with_source(headers: dict[str, str], extra: object) -> httpx.Headers:
     """The headers of a call: the static ones, then those of the header source, which win over a static one of the
-    same name."""
+    same name. A header the client sets itself is refused, and the call is not sent."""
     if not isinstance(extra, Mapping):
         raise ConfigurationError("the header source did not return a mapping of headers")
     merged = httpx.Headers(headers)
     for name, value in extra.items():
         if not isinstance(name, str) or not isinstance(value, str):
             raise ConfigurationError("the header source returned a header that is not text")
+        refuse_reserved_header(name)
         merged[name] = value
     return merged
 

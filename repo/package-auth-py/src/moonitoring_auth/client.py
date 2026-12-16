@@ -9,8 +9,8 @@ from typing import Any
 
 import httpx
 
-from ._core import Core, Request, base_headers, read_json, unreachable, with_source
-from .act_as import check_config, verify_access_token
+from ._core import Core, Request, base_headers, check_config, given_metadata, read_json, unreachable, with_source
+from .act_as import verify_access_token
 from .authorization import AuthorizationOptions, AuthorizationRequest, CallbackParams, PendingAuthorization
 from .config import ClientConfig, HeaderSource
 from .errors import ActAsError, ActAsReason, ConfigurationError, IdTokenError, IdTokenReason, StatusError
@@ -56,9 +56,9 @@ class Client:
         cls, config: ClientConfig, document: Mapping[str, Any], *, http_client: httpx.Client | None = None
     ) -> Client:
         """Builds the client from the issuer's metadata given by the application, checked like a discovered document;
-        no discovery call is made. For a server that reaches the issuer's endpoints at an address of its own."""
-        given = dict(document) if isinstance(document, Mapping) else document
-        core = Core(config, ProviderMetadata.from_document(given, config.resolved_issuer))
+        no discovery call is made, and it must announce ``authorization_response_iss_parameter_supported``. For a server
+        that reaches the issuer's endpoints at an address of its own."""
+        core = Core(config, given_metadata(config, document))
         http = http_client or httpx.Client(timeout=config.timeout, follow_redirects=False)
         return cls(core, http, owns_http=http_client is None)
 
@@ -86,7 +86,7 @@ class Client:
         elif pending.nonce is not None:
             raise IdTokenError(IdTokenReason.MISSING)
         if session is not None:
-            tokens = tokens.with_act_as(self._verify_act_as(tokens.access_token, session))
+            tokens = tokens.with_act_as(self._verify_act_as(tokens.access_token, session, tokens.active_organization))
         return tokens
 
     def refresh(self, refresh_token: Secret, params: dict[str, str] | None = None) -> Tokens:
@@ -139,13 +139,13 @@ class Client:
             return tokens.with_claims(self.verify_id_token(tokens.id_token, None))
         return tokens
 
-    def _verify_act_as(self, access_token: Secret, session: str) -> ActAs:
+    def _verify_act_as(self, access_token: Secret, session: str, organization: str | None) -> ActAs:
         expected = self._core.expected(None)
         try:
             alg, key = self._key(access_token, expected.algorithms)
         except IdTokenError as error:
             raise ActAsError(ActAsReason.INVALID_TOKEN) from error
-        return verify_access_token(access_token, alg, key, expected, session)
+        return verify_access_token(access_token, alg, key, expected, session, organization)
 
     def _key(self, token: Secret, algorithms: tuple[str, ...]) -> tuple[str, Any]:
         alg, kid = read_header(token, algorithms)
@@ -174,7 +174,7 @@ def _send(http: httpx.Client, request: Request, source: HeaderSource | None) -> 
             raise ConfigurationError("the header source returned an awaitable: use it with an AsyncClient")
         headers = with_source(request.headers, extra)
     try:
-        return http.request(request.method, request.url, headers=headers, data=request.form)
+        return http.request(request.method, request.url, headers=headers, data=request.form, follow_redirects=False)
     except httpx.HTTPError as error:
         raise unreachable(request.endpoint, error) from None
 

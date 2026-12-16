@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -16,15 +15,11 @@ from .id_token import Expected
 from .secret import Secret
 from .tokens import ActAs, Tokens
 
-_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+#: The audience of a Log in as access token.
+AUDIENCE = "organization"
 
 
-def looks_like_uuid(value: object) -> bool:
-    """Whether ``value`` is written like a UUID: 36 characters, hexadecimal with dashes at 8, 13, 18 and 23."""
-    return isinstance(value, str) and _UUID.fullmatch(value) is not None
-
-
-def check_config(config: ClientConfig) -> None:
+def check_act_as_endpoint(config: ClientConfig) -> None:
     """Refuses an ``act_as_endpoint`` that is not an absolute https address (or http on a loopback address, for a
     loopback issuer)."""
     endpoint = config.act_as_endpoint
@@ -53,9 +48,12 @@ def announced_session(pending: PendingAuthorization, tokens: Tokens) -> str | No
     return pending.act_as_session
 
 
-def verify_access_token(token: Secret, alg: str, key: Any, expected: Expected, session: str) -> ActAs:
-    """Verifies the access token of a Log in as session: the issuer's signature, ``iss``, ``exp`` and ``nbf``, ``sid``
-    the session, ``client_id`` this client, ``sub`` and ``act.sub``. There is no audience to check."""
+def verify_access_token(
+    token: Secret, alg: str, key: Any, expected: Expected, session: str, organization: str | None
+) -> ActAs:
+    """Verifies the access token of a Log in as session: the issuer's signature, ``iss``, ``exp`` and ``nbf``, ``aud``
+    ``organization`` (alone), ``org`` the answer's ``active_organization``, ``sid`` the session, ``client_id`` this
+    client, ``sub`` and ``act.sub``."""
     try:
         claims = jwt.decode(
             token.expose(),
@@ -69,9 +67,12 @@ def verify_access_token(token: Secret, alg: str, key: Any, expected: Expected, s
         raise ActAsError(ActAsReason.INVALID_TOKEN) from error
     act = claims.get("act")
     actor = act.get("sub") if isinstance(act, dict) else None
-    subject = claims.get("sub")
+    subject, audience = claims.get("sub"), claims.get("aud")
     if (
-        claims.get("sid") != session
+        audience not in (AUDIENCE, [AUDIENCE])
+        or organization is None
+        or claims.get("org") != organization
+        or claims.get("sid") != session
         or claims.get("client_id") != expected.client_id
         or not isinstance(subject, str)
         or not subject

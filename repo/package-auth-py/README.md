@@ -57,7 +57,8 @@ only MooNitoring's testers; pass the header your proxy needs with `headers=(("Na
 ## Organization
 
 The tokens name the Organization they work in: `tokens.active_organization`, or `None` when the person has several and
-chose none. **Switching renews the tokens for another Organization**:
+chose none. **An Organization id is a UUID** (36 characters, hexadecimal in either case, dashes at 8, 13, 18 and 23);
+an answer's id in another form is dropped. **Switching renews the tokens for another Organization**:
 
 ```python
 tokens = client.switch_organization(session.refresh_token, organization_id)  # a UUID, else ConfigurationError
@@ -89,7 +90,10 @@ issuer). Every refusal is an `ActAsError` with its `reason`.
 
 `header_source` is a function called **before every call to the issuer**; its headers are added after `headers` and
 win over one of the same name. It is how an app sends a credential it renews, such as `Proxy-Authorization`; what it
-raises reaches the caller unchanged. An `AsyncClient` also accepts one that returns an awaitable.
+raises reaches the caller unchanged. An `AsyncClient` also accepts one that returns an awaitable. **`Authorization`,
+`Host`, `Content-Length` and `Content-Type` are the client's own**: a fixed one is refused when the client is built, one
+from the source when the call is made, with a `ConfigurationError` and nothing sent. A gate's credential goes in
+`Proxy-Authorization`.
 
 ```python
 config = ClientConfig("my-app", header_source=lambda: {"Proxy-Authorization": f"Bearer {gate_token()}"})
@@ -97,16 +101,18 @@ config = ClientConfig("my-app", header_source=lambda: {"Proxy-Authorization": f"
 
 When the server reaches the issuer at an address of its own, give the issuer's metadata instead of discovering it:
 `Client.from_metadata(config, document)`. **The document is checked like a discovered one**: it must name the
-configured issuer, and no discovery call is made.
+configured issuer, and no discovery call is made. It must also announce
+`authorization_response_iss_parameter_supported`, so that every callback's `iss` is checked. The client never follows
+a redirect, whatever `http_client` it is given.
 
 ## Typed refusals
 
 Every refusal of the token and revocation endpoints is an `OAuthError`: `error` as received, `kind` normalized
 (`OAuthErrorKind`, the same for `organization_not_admitted` and the Problem Details slug `organization-not-admitted`),
-`description`, `refusal`, `reason`, `organization` and `status`. **Status 429 is a `TooManyRequestsError`**, a
-`StatusError` with `retry_after` in seconds when the issuer gave one; an answer with no usable code is a
-`StatusError`. The texts are the issuer's, cut short and without control characters; an error's message names only the
-code and the refusal.
+`description`, `refusal`, `reason`, `organization` (a UUID, else none) and `status`. **Status 429 is a
+`TooManyRequestsError`**, a `StatusError` with `retry_after` in seconds when the issuer gave 1 to 10 digits; an answer
+with no usable code is a `StatusError`. The texts are the issuer's, cut short and without control characters; an
+error's message names only the code and the refusal.
 
 ## Public API
 
@@ -127,7 +133,8 @@ issuer or a missing one when the issuer announces it (RFC 9207), an ID token wit
 an unknown key, `none` or a shared secret, a discovery document of another issuer or with plain-http endpoints, and a
 return path to another site. For Log in as: a session id that is not a UUID, a Console address that is not https, an
 answer without the session or for another one, a person's sign-in answered with a session, and a session token with
-another signature, issuer, `sid` or `client_id`, without `act.sub`, or expired.
+another signature, issuer, audience than `organization`, `org` than the answer's Organization, `sid` or `client_id`,
+without `act.sub`, or expired.
 
 ## Development
 

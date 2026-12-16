@@ -7,12 +7,13 @@ import re
 import unicodedata
 from typing import TypeGuard
 
+from ._checks import looks_like_uuid
 from .errors import OAuthError, StatusError, TooManyRequestsError
 
 #: The ``type`` of a MooNitoring Problem Details, followed by its slug.
 PROBLEM_TYPE = "urn:moonitoring:problem:"
 _ERROR_CODE = re.compile(r"[\x20\x21\x23-\x5b\x5d-\x7e]{1,128}")
-_SECONDS = re.compile(r"[0-9]{1,12}")
+_SECONDS = re.compile(r"[0-9]{1,10}")
 
 
 def is_error_code(code: object) -> TypeGuard[str]:
@@ -29,7 +30,7 @@ def printable(text: str | None) -> str | None:
 
 
 def retry_after(value: str | None) -> int | None:
-    """``Retry-After`` as whole seconds, when it is a non-negative integer (not a date)."""
+    """``Retry-After`` as whole seconds, when it is 1 to 10 digits with no sign (not a date)."""
     if value is None or _SECONDS.fullmatch(value.strip()) is None:
         return None
     return int(value.strip())
@@ -59,16 +60,10 @@ def refusal_of(endpoint: str, status: int, body: bytes, retry: str | None = None
         _text(description),
         refusal=refusal if is_error_code(refusal) else None,
         reason=_text(document.get("reason")),
-        organization=_organization(document.get("organization")),
+        organization=organization if looks_like_uuid(organization := document.get("organization")) else None,
         status=status,
     )
 
 
 def _text(value: object) -> str | None:
     return printable(value) if isinstance(value, str) else None
-
-
-def _organization(value: object) -> str | None:
-    if isinstance(value, str) and 0 < len(value) <= 64 and value.isprintable():
-        return value
-    return None

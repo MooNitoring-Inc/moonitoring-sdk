@@ -18,6 +18,7 @@ from moonitoring_auth import (
     OAuthError,
     OAuthErrorKind,
     Secret,
+    StatusError,
     TooManyRequestsError,
 )
 
@@ -93,4 +94,16 @@ async def test_an_async_client_reads_too_many_requests(fake: Fake) -> None:
         with pytest.raises(TooManyRequestsError) as refused:
             await client.refresh(Secret("refresh-0"))
         assert refused.value.retry_after == 30 and refused.value.status == 429
+    await http.aclose()
+
+
+async def test_an_async_client_follows_no_redirect_and_refuses_a_reserved_source_header(fake: Fake) -> None:
+    http = httpx.AsyncClient(transport=fake.transport(), follow_redirects=True)
+    async with await AsyncClient.discover(fake.config(), http_client=http) as client:
+        fake.redirect_token = True
+        with pytest.raises(StatusError) as refused:
+            await client.refresh(Secret("refresh-0"))
+        assert refused.value.status == 302 and not fake.followed
+    with pytest.raises(ConfigurationError):
+        await AsyncClient.discover(fake.config(header_source=lambda: {"Host": "evil.example"}), http_client=http)
     await http.aclose()

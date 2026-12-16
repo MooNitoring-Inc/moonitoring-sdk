@@ -99,6 +99,7 @@ def test_an_unsafe_console_address_is_refused_when_the_client_is_built(fake: Fak
 def test_a_loopback_console_is_accepted_only_for_a_loopback_issuer(fake: Fake) -> None:
     local = "http://127.0.0.1:8400"
     document = {"issuer": local, "authorization_endpoint": f"{local}/authorize", "token_endpoint": f"{local}/token"}
+    document["authorization_response_iss_parameter_supported"] = True
     config = ClientConfig("app", issuer=Issuer(local), act_as_endpoint="http://127.0.0.1:8401/act-as/authorize")
     with Client.from_metadata(config, document) as client:
         assert client.metadata.issuer == local
@@ -126,10 +127,32 @@ def test_the_console_sends_no_iss_but_a_wrong_one_is_refused(fake: Fake) -> None
 
 
 @pytest.mark.parametrize(
-    "mode", ["wrong_sid", "no_act", "no_actor", "wrong_client", "wrong_issuer", "expired", "other_key"]
+    "mode",
+    [
+        "wrong_sid",
+        "no_act",
+        "no_actor",
+        "wrong_client",
+        "wrong_issuer",
+        "wrong_aud",
+        "two_audiences",
+        "wrong_org",
+        "expired",
+        "other_key",
+    ],
 )
 def test_a_bad_session_token_is_refused(fake: Fake, mode: str) -> None:
     fake.act_as_token = mode
+    assert reason_of(fake) is ActAsReason.INVALID_TOKEN
+
+
+def test_an_audience_of_one_member_is_accepted(fake: Fake) -> None:
+    fake.act_as_token = "audience_list"
+    assert act_as_sign_in(fake).act_as is not None
+
+
+def test_a_session_token_for_an_organization_the_answer_does_not_name_is_refused(fake: Fake) -> None:
+    fake.organization = "farm-1"
     assert reason_of(fake) is ActAsReason.INVALID_TOKEN
 
 
