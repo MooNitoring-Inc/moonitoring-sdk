@@ -39,6 +39,8 @@ struct SealedSignIn {
     redirect_uri: String,
     return_to: String,
     started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    act_as_session: Option<String>,
 }
 
 impl Drop for SealedSignIn {
@@ -89,6 +91,7 @@ impl CookieSealer {
             redirect_uri: pending.redirect_uri().to_string(),
             return_to: super::safe_return_to(Some(return_to)),
             started_at: now(),
+            act_as_session: pending.act_as_session().map(str::to_string),
         };
         self.seal(&sealed, SIGN_IN)
     }
@@ -101,12 +104,15 @@ impl CookieSealer {
         if age >= SIGN_IN_LIFETIME.as_secs() {
             return None;
         }
-        let pending = PendingAuthorization::restore(
+        let mut pending = PendingAuthorization::restore(
             Secret::new(opened.state.as_str()),
             opened.nonce.as_deref().map(Secret::new),
             Secret::new(opened.verifier.as_str()),
             opened.redirect_uri.as_str(),
         );
+        if let Some(session) = &opened.act_as_session {
+            pending = pending.for_act_as(session.as_str());
+        }
         Some((pending, opened.return_to.clone()))
     }
 
@@ -229,6 +235,32 @@ mod tests {
         let sealed = sealer.seal_sign_in(&pending(), "//evil.example").unwrap();
         assert!(sealer.open_session(&sealed).is_none());
         assert_eq!(sealer.open_sign_in(&sealed).unwrap().1, "/");
+    }
+
+    #[test]
+    fn a_log_in_as_sign_in_keeps_its_session_and_an_older_session_still_opens() {
+        let sealer = CookieSealer::new(&[7; 32]).unwrap();
+        let session = "1b4e28ba-2fa1-41d2-883f-0016d3cca427";
+        let sealed = sealer
+            .seal_sign_in(&pending().for_act_as(session), "/")
+            .unwrap();
+        let (opened, _) = sealer.open_sign_in(&sealed).unwrap();
+        assert_eq!(opened.act_as_session(), Some(session));
+
+        // A session sealed before the Organization and Log in as members existed.
+        let older = sealer
+            .seal(
+                &serde_json::json!({
+                    "access_token": "at", "refresh_token": "rt", "expires_at": 1, "subject": "person-1"
+                }),
+                SESSION,
+            )
+            .unwrap();
+        let opened = sealer.open_session(&older).unwrap();
+        assert_eq!(opened.subject(), "person-1");
+        assert_eq!(opened.active_organization(), None);
+        assert!(opened.act_as().is_none());
+        assert!(!opened.has_ended());
     }
 
     #[test]

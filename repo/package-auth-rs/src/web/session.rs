@@ -5,9 +5,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-use crate::{Error, IdTokenError, Secret, Tokens};
+use crate::{ActAs, ActAsError, Error, IdTokenError, Secret, TokenTypeHint, Tokens};
 
-/// The session as sealed.
+/// A Log in as session as sealed; its person is the session's subject.
+#[derive(Serialize, Deserialize)]
+pub(super) struct SealedActAs {
+    session: String,
+    actor: String,
+    ends_at: u64,
+}
+
+/// The session as sealed. The members added after the first version are optional, so a cookie sealed before them
+/// still opens.
 #[derive(Serialize, Deserialize)]
 pub(super) struct SealedSession {
     access_token: String,
@@ -20,6 +29,10 @@ pub(super) struct SealedSession {
     name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_organization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    act_as: Option<SealedActAs>,
 }
 
 impl Drop for SealedSession {
@@ -29,8 +42,9 @@ impl Drop for SealedSession {
     }
 }
 
-/// A signed-in person's session on a web app's server: the tokens, which never reach the page, and who the person
-/// is, from the verified ID token. Immutable: a refresh gives a new session. Never shown by `Debug`.
+/// A signed-in person's session on a web app's server: the tokens, which never reach the page, who the person is
+/// (from the verified ID token), the Organization the tokens act in and, for a member of staff who logged in as the
+/// person, the Log in as session. Immutable: a refresh gives a new session. Never shown by `Debug`.
 #[derive(Clone)]
 pub struct WebSession {
     access_token: Secret,
@@ -39,25 +53,54 @@ pub struct WebSession {
     subject: String,
     name: Option<String>,
     email: Option<String>,
+    active_organization: Option<String>,
+    act_as: Option<ActAs>,
 }
 
 impl WebSession {
-    /// The session of a finished sign-in. Its tokens must carry a verified ID token: the session is about a person.
+    /// The session of a finished sign-in. A person's own tokens must carry a verified ID token: the session is about
+    /// a person. The tokens of a Log in as session name the person in their verified access token instead; the
+    /// session has no refresh token, no name and no e-mail, and ends with the Log in as session.
     pub fn from_sign_in(tokens: &Tokens) -> Result<Self, Error> {
-        let claims = tokens.id_token_claims().ok_or(IdTokenError::Missing)?;
+        let expires_at = tokens.expires_at().and_then(seconds);
+        let (subject, name, email, expires_at) = match (tokens.act_as(), tokens.id_token_claims()) {
+            (Some(act_as), _) => (
+                act_as.subject().to_string(),
+                None,
+                None,
+                Some(expires_at.map_or(act_as.ends_at(), |at| at.min(act_as.ends_at()))),
+            ),
+            (None, Some(claims)) => (
+                claims.subject().to_string(),
+                claims.name().map(str::to_string),
+                claims.email().map(str::to_string),
+                expires_at,
+            ),
+            (None, None) => return Err(IdTokenError::Missing.into()),
+        };
         Ok(Self {
             access_token: tokens.access_token().clone(),
-            refresh_token: tokens.refresh_token().cloned(),
-            expires_at: tokens.expires_at().and_then(seconds),
-            subject: claims.subject().to_string(),
-            name: claims.name().map(str::to_string),
-            email: claims.email().map(str::to_string),
+            refresh_token: if tokens.act_as().is_some() {
+                None
+            } else {
+                tokens.refresh_token().cloned()
+            },
+            expires_at,
+            subject,
+            name,
+            email,
+            active_organization: tokens.active_organization().map(str::to_string),
+            act_as: tokens.act_as().cloned(),
         })
     }
 
-    /// The same person with the tokens of a refresh: the new refresh token when the issuer rotated it, else the
-    /// one kept. A refresh whose ID token names another person is refused.
+    /// The same person with the tokens of a refresh or of a switch of Organization: the new refresh token when the
+    /// issuer rotated it, else the one kept, and the Organization the new tokens act in. A refresh whose ID token
+    /// names another person is refused, and so is any for a Log in as session, which is never renewed.
     pub fn refreshed(&self, tokens: &Tokens) -> Result<Self, Error> {
+        if self.act_as.is_some() {
+            return Err(ActAsError::Ended.into());
+        }
         if let Some(claims) = tokens.id_token_claims()
             && claims.subject() != self.subject
         {
@@ -70,8 +113,40 @@ impl WebSession {
                 .cloned()
                 .or_else(|| self.refresh_token.clone()),
             expires_at: tokens.expires_at().and_then(seconds),
+            active_organization: tokens.active_organization().map(str::to_string),
             ..self.clone()
         })
+    }
+
+    /// The Organization the access token acts in; `None` while the person, who belongs to several, has not chosen.
+    pub fn active_organization(&self) -> Option<&str> {
+        self.active_organization.as_deref()
+    }
+
+    /// The Log in as session, when a member of staff is acting as the person: show a banner on every page that
+    /// names who is acting and when it ends. Its Organization is fixed at launch.
+    pub fn act_as(&self) -> Option<&ActAs> {
+        self.act_as.as_ref()
+    }
+
+    /// Whether this is a Log in as session that has ended: it is never renewed, so its token is useless and the
+    /// session is over. A person's own session never ends this way; it is renewed.
+    pub fn has_ended(&self) -> bool {
+        self.act_as.as_ref().is_some_and(|act_as| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(true, |now| now.as_secs() >= act_as.ends_at())
+        })
+    }
+
+    /// What to revoke at sign-out (RFC 7009): the refresh token, which ends the chain; for a Log in as session, which
+    /// has none, the access token, which ends the session at the issuer ("End"). `None` when there is nothing.
+    pub fn revocation(&self) -> Option<(&Secret, TokenTypeHint)> {
+        match (&self.refresh_token, &self.act_as) {
+            (Some(refresh_token), None) => Some((refresh_token, TokenTypeHint::RefreshToken)),
+            (_, Some(_)) => Some((&self.access_token, TokenTypeHint::AccessToken)),
+            (None, None) => None,
+        }
     }
 
     /// The access token, for the calls the server makes on the person's behalf.
@@ -120,6 +195,12 @@ impl WebSession {
             subject: self.subject.clone(),
             name: self.name.clone(),
             email: self.email.clone(),
+            active_organization: self.active_organization.clone(),
+            act_as: self.act_as.as_ref().map(|act_as| SealedActAs {
+                session: act_as.session().to_string(),
+                actor: act_as.actor().to_string(),
+                ends_at: act_as.ends_at(),
+            }),
         }
     }
 
@@ -131,6 +212,15 @@ impl WebSession {
             subject: sealed.subject.clone(),
             name: sealed.name.clone(),
             email: sealed.email.clone(),
+            active_organization: sealed.active_organization.clone(),
+            act_as: sealed.act_as.as_ref().map(|act_as| {
+                ActAs::restore(
+                    act_as.session.clone(),
+                    sealed.subject.clone(),
+                    act_as.actor.clone(),
+                    act_as.ends_at,
+                )
+            }),
         }
     }
 }
@@ -139,6 +229,8 @@ impl std::fmt::Debug for WebSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WebSession")
             .field("expires_at", &self.expires_at)
+            .field("active_organization", &self.active_organization)
+            .field("act_as", &self.act_as)
             .finish_non_exhaustive()
     }
 }

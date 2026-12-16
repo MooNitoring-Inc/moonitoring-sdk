@@ -4,7 +4,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::environment::is_loopback;
-use crate::http::{self, Auth};
+use crate::http::{Auth, Http};
 use crate::{Error, Issuer};
 
 /// The OpenID Connect discovery document, read first.
@@ -38,6 +38,14 @@ pub struct ProviderMetadata {
 }
 
 impl ProviderMetadata {
+    /// The metadata of a JSON document the application keeps itself, for
+    /// [`Client::with_metadata`](crate::Client::with_metadata): an issuer whose endpoints this server reaches at an
+    /// address of its own. It is checked like a discovered document when the client is built.
+    pub fn from_json(document: &str) -> Result<Self, Error> {
+        serde_json::from_str(document)
+            .map_err(|error| Error::Discovery(format!("the document cannot be read: {error}")))
+    }
+
     /// The issuer identifier, equal to the one configured.
     pub fn issuer(&self) -> &str {
         &self.issuer
@@ -94,7 +102,7 @@ impl ProviderMetadata {
 
     /// Checks that the document belongs to `issuer`, supports PKCE `S256` and names only endpoints that are safe
     /// to send a code or a token to.
-    fn check(self, issuer: &Issuer) -> Result<Self, Error> {
+    pub(crate) fn check(self, issuer: &Issuer) -> Result<Self, Error> {
         if self.issuer != issuer.as_str() {
             return Err(Error::Discovery("the document names another issuer".into()));
         }
@@ -117,12 +125,7 @@ impl ProviderMetadata {
             self.end_session_endpoint.as_ref(),
         ];
         for endpoint in endpoints.into_iter().flatten() {
-            let allowed = match endpoint.scheme() {
-                "https" => true,
-                "http" => issuer.is_loopback() && is_loopback(endpoint),
-                _ => false,
-            };
-            if !allowed {
+            if !safe_endpoint(issuer, endpoint) {
                 return Err(Error::Discovery(
                     "the document names an endpoint that is not https".into(),
                 ));
@@ -132,21 +135,31 @@ impl ProviderMetadata {
     }
 }
 
+/// Whether a code or a token may be sent to `endpoint`: `https`, or `http` on this computer for an issuer on this
+/// computer.
+pub(crate) fn safe_endpoint(issuer: &Issuer, endpoint: &Url) -> bool {
+    match endpoint.scheme() {
+        "https" => true,
+        "http" => issuer.is_loopback() && is_loopback(endpoint),
+        _ => false,
+    }
+}
+
 /// Reads and checks the metadata of `issuer`: the OpenID Connect document, or the OAuth 2.0 one when the issuer
 /// has no OpenID Connect document (404).
-pub(crate) async fn discover(
-    client: &reqwest::Client,
-    issuer: &Issuer,
-) -> Result<ProviderMetadata, Error> {
+pub(crate) async fn discover(http: &Http, issuer: &Issuer) -> Result<ProviderMetadata, Error> {
     let openid = well_known(issuer, OPENID_CONFIGURATION, false)?;
-    let metadata =
-        match http::get_json::<ProviderMetadata>(client, "discovery", &openid, Auth::None).await {
-            Err(Error::Status { status: 404, .. }) => {
-                let oauth = well_known(issuer, OAUTH_AUTHORIZATION_SERVER, true)?;
-                http::get_json::<ProviderMetadata>(client, "discovery", &oauth, Auth::None).await?
-            }
-            other => other?,
-        };
+    let metadata = match http
+        .get_json::<ProviderMetadata>("discovery", &openid, Auth::None)
+        .await
+    {
+        Err(Error::Status { status: 404, .. }) => {
+            let oauth = well_known(issuer, OAUTH_AUTHORIZATION_SERVER, true)?;
+            http.get_json::<ProviderMetadata>("discovery", &oauth, Auth::None)
+                .await?
+        }
+        other => other?,
+    };
     metadata.check(issuer)
 }
 

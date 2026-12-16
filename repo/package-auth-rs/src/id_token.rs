@@ -9,6 +9,7 @@ use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::{Algorithm, Validation};
 use serde::Deserialize;
 
+use crate::http::Http;
 use crate::jwks::JwksCache;
 use crate::{Error, IdTokenClaims, IdTokenError, Secret};
 
@@ -29,10 +30,10 @@ pub(crate) struct Expected<'a> {
 
 /// The header's `alg`, read before anything else, so that an algorithm this client refuses is named in the error.
 #[derive(Deserialize)]
-struct RawHeader {
-    alg: String,
+pub(crate) struct RawHeader {
+    pub(crate) alg: String,
     #[serde(default)]
-    kid: Option<String>,
+    pub(crate) kid: Option<String>,
 }
 
 /// Verifies the signature with the issuer's key, then `iss`, `aud`, `azp`, `exp`, `nbf`, `iat` and `nonce`.
@@ -40,11 +41,11 @@ pub(crate) async fn verify(
     token: &Secret,
     expected: &Expected<'_>,
     keys: &JwksCache,
-    client: &reqwest::Client,
+    http: &Http,
 ) -> Result<IdTokenClaims, Error> {
     let header = read_header(token.expose())?;
     let alg = accepted_algorithm(&header.alg, expected.algorithms)?;
-    let key = keys.key_for(client, header.kid.as_deref(), alg).await?;
+    let key = keys.key_for(http, header.kid.as_deref(), alg).await?;
 
     let mut validation = Validation::new(alg);
     validation.set_issuer(&[expected.issuer]);
@@ -75,7 +76,7 @@ pub(crate) async fn verify(
     Ok(claims)
 }
 
-fn read_header(token: &str) -> Result<RawHeader, Error> {
+pub(crate) fn read_header(token: &str) -> Result<RawHeader, Error> {
     let encoded = token.split('.').next().ok_or(IdTokenError::Malformed)?;
     let bytes = URL_SAFE_NO_PAD
         .decode(encoded)
@@ -85,7 +86,7 @@ fn read_header(token: &str) -> Result<RawHeader, Error> {
 
 /// `alg`, when it is an asymmetric algorithm the issuer announces (or one of [`DEFAULT_ALGORITHMS`] when it
 /// announces none).
-fn accepted_algorithm(alg: &str, announced: &[String]) -> Result<Algorithm, Error> {
+pub(crate) fn accepted_algorithm(alg: &str, announced: &[String]) -> Result<Algorithm, Error> {
     let refused = || IdTokenError::UnsupportedAlgorithm(printable_alg(alg));
     let parsed = Algorithm::from_str(alg).map_err(|_| refused())?;
     let asymmetric = !matches!(

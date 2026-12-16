@@ -23,6 +23,12 @@ use url::Url;
 pub const CLIENT_ID: &str = "test-app";
 pub const CLIENT_SECRET: &str = "test-secret";
 pub const SUBJECT: &str = "person-1";
+/// The Organization of a person's sign-in, and another one of theirs.
+pub const ORGANIZATION: &str = "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
+pub const OTHER_ORGANIZATION: &str = "0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d";
+/// A Log in as session, and the member of staff acting.
+pub const SESSION: &str = "1b4e28ba-2fa1-41d2-883f-0016d3cca427";
+pub const STAFF: &str = "staff-7";
 
 const ISSUER_KEY: &str = include_str!("../../../../testdata/issuer-es256.pem");
 const OTHER_KEY: &str = include_str!("../../../../testdata/other-es256.pem");
@@ -46,6 +52,28 @@ pub enum IdTokenMode {
     AlgNone,
 }
 
+/// How the answer to a Log in as code is made, to test each refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActAsMode {
+    Good,
+    WithoutActAs,
+    OtherSession,
+    WrongSid,
+    NoActor,
+    WrongClient,
+    Expired,
+    SignedWithOtherKey,
+}
+
+/// A code the fake issued.
+#[derive(Debug, Clone)]
+pub struct IssuedCode {
+    pub challenge: String,
+    pub nonce: Option<String>,
+    pub redirect_uri: String,
+    pub act_as_session: Option<String>,
+}
+
 /// What the fake does and what it saw.
 pub struct Knobs {
     pub openid_document: bool,
@@ -59,8 +87,23 @@ pub struct Knobs {
     pub basic_auth_seen: bool,
     /// The value of `x-gate` on the last discovery, as a proxy in front of the issuer would read it.
     pub gate_header: Option<String>,
-    /// The codes issued: code → (challenge, nonce, redirect_uri).
-    pub codes: HashMap<String, (String, Option<String>, String)>,
+    /// The codes issued.
+    pub codes: HashMap<String, IssuedCode>,
+    /// The Organization a person's tokens carry; `None` as for someone with several who chose none.
+    pub active_organization: Option<String>,
+    /// A switch is refused with `organization_not_admitted`, this refusal and this reason.
+    pub refuse_switch: Option<(String, Option<String>)>,
+    /// The `organization_id` of each refresh.
+    pub switches: Vec<Option<String>>,
+    /// Every token request answers 429 with `Retry-After: 7`.
+    pub too_many_requests: bool,
+    /// The value of `x-gate` on every call, by path.
+    pub gates: Vec<(String, Option<String>)>,
+    /// How many discovery documents were served.
+    pub discoveries: u32,
+    pub act_as: ActAsMode,
+    /// A person's code is answered with the token of a Log in as session.
+    pub answer_person_with_act_as: bool,
 }
 
 impl Default for Knobs {
@@ -77,6 +120,14 @@ impl Default for Knobs {
             basic_auth_seen: false,
             gate_header: None,
             codes: HashMap::new(),
+            active_organization: Some(ORGANIZATION.into()),
+            refuse_switch: None,
+            switches: Vec::new(),
+            too_many_requests: false,
+            gates: Vec::new(),
+            discoveries: 0,
+            act_as: ActAsMode::Good,
+            answer_person_with_act_as: false,
         }
     }
 }
@@ -124,20 +175,18 @@ impl Fake {
         Client::discover(self.config()).await.unwrap()
     }
 
+    /// The Console's `/act-as/authorize` of this fake (it serves nothing there: [`Fake::authorize_act_as`] plays it).
+    pub fn act_as_endpoint(&self) -> String {
+        format!("{}/act-as/authorize", self.issuer)
+    }
+
     /// What the issuer's authorization page does: records the request and gives the query of its redirect.
     pub fn authorize(&self, url: &Url) -> String {
         let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        assert_eq!(url.path(), "/authorize");
         assert_eq!(query["response_type"], "code");
         assert_eq!(query["code_challenge_method"], "S256");
-        let code = format!("code-{}", self.knobs().codes.len());
-        self.knobs().codes.insert(
-            code.clone(),
-            (
-                query["code_challenge"].clone(),
-                query.get("nonce").cloned(),
-                query["redirect_uri"].clone(),
-            ),
-        );
+        let code = self.issue(&query, None);
         let mut answer = url::form_urlencoded::Serializer::new(String::new());
         answer
             .append_pair("code", &code)
@@ -145,6 +194,57 @@ impl Fake {
         answer.append_pair("iss", &self.issuer);
         answer.finish()
     }
+
+    /// What the Console's `/act-as/authorize` does: checks the address is an app's sign-in for a session, has
+    /// `access` issue the session's code, and answers with the code and the `state` only, no `iss`.
+    pub fn authorize_act_as(&self, url: &Url) -> String {
+        let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        assert_eq!(url.path(), "/act-as/authorize");
+        let mut names: Vec<&str> = query.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "client_id",
+                "code_challenge",
+                "code_challenge_method",
+                "redirect_uri",
+                "response_type",
+                "session",
+                "state"
+            ],
+            "only the parameters the Console reads"
+        );
+        let code = self.issue(&query, Some(query["session"].clone()));
+        let mut answer = url::form_urlencoded::Serializer::new(String::new());
+        answer
+            .append_pair("code", &code)
+            .append_pair("state", &query["state"]);
+        answer.finish()
+    }
+
+    fn issue(&self, query: &HashMap<String, String>, act_as_session: Option<String>) -> String {
+        let code = format!("code-{}", self.knobs().codes.len());
+        self.knobs().codes.insert(
+            code.clone(),
+            IssuedCode {
+                challenge: query["code_challenge"].clone(),
+                nonce: query.get("nonce").cloned(),
+                redirect_uri: query["redirect_uri"].clone(),
+                act_as_session,
+            },
+        );
+        code
+    }
+}
+
+/// Records the gate header of a call, as a proxy in front of the issuer would read it.
+fn gate(fake: &Fake, path: &str, headers: &HeaderMap) {
+    let value = headers
+        .get("x-gate")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    fake.knobs().gates.push((path.to_string(), value));
 }
 
 fn metadata(fake: &Fake) -> Value {
@@ -169,6 +269,8 @@ async fn openid_document(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> R
         .get("x-gate")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    gate(&fake, "discovery", &headers);
+    fake.knobs().discoveries += 1;
     if !fake.knobs().openid_document {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -179,13 +281,26 @@ async fn oauth_document(State(fake): State<Arc<Fake>>) -> Response {
     Json(metadata(&fake)).into_response()
 }
 
-async fn jwks() -> Json<Value> {
+async fn jwks(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> Json<Value> {
+    gate(&fake, "jwks", &headers);
     let key: Value = serde_json::from_str(ISSUER_JWK).unwrap();
     Json(json!({ "keys": [key] }))
 }
 
 fn oauth_error(error: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response()
+}
+
+fn not_admitted(refusal: &str, reason: Option<&str>) -> Response {
+    let mut body = json!({
+        "error": "organization_not_admitted",
+        "error_description": "the app may not work in this Organization",
+        "refusal": refusal,
+    });
+    if let Some(reason) = reason {
+        body["reason"] = reason.into();
+    }
+    (StatusCode::FORBIDDEN, Json(body)).into_response()
 }
 
 fn now() -> u64 {
@@ -219,12 +334,21 @@ async fn token(
     headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
+    gate(&fake, "token", &headers);
+    if fake.knobs().too_many_requests {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", "7"), ("content-type", "application/problem+json")],
+            r#"{"type":"urn:moonitoring:problem:too-many-requests","title":"Too many requests","status":429}"#,
+        )
+            .into_response();
+    }
     if !client_ok(&fake, &headers, &form) {
         return oauth_error("invalid_client");
     }
     let nonce = match form.get("grant_type").map(String::as_str) {
         Some("authorization_code") => {
-            let Some((challenge, nonce, redirect)) = form
+            let Some(issued) = form
                 .get("code")
                 .and_then(|code| fake.knobs().codes.remove(code))
             else {
@@ -232,15 +356,32 @@ async fn token(
             };
             let verifier = form.get("code_verifier").cloned().unwrap_or_default();
             let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-            if computed != challenge || form.get("redirect_uri") != Some(&redirect) {
+            if computed != issued.challenge
+                || form.get("redirect_uri") != Some(&issued.redirect_uri)
+            {
                 return oauth_error("invalid_grant");
             }
-            nonce
+            if let Some(session) = issued.act_as_session {
+                return act_as_answer(&fake, &session);
+            }
+            if fake.knobs().answer_person_with_act_as {
+                return act_as_answer(&fake, SESSION);
+            }
+            issued.nonce
         }
         Some("refresh_token") => {
             let expected = format!("refresh-{}", fake.knobs().refresh_counter);
             if form.get("refresh_token") != Some(&expected) {
                 return oauth_error("invalid_grant");
+            }
+            let asked = form.get("organization_id").cloned();
+            fake.knobs().switches.push(asked.clone());
+            if let Some(asked) = asked {
+                let refused = fake.knobs().refuse_switch.clone();
+                if let Some((refusal, reason)) = refused {
+                    return not_admitted(&refusal, reason.as_deref());
+                }
+                fake.knobs().active_organization = Some(asked);
             }
             fake.knobs().refresh_counter += 1;
             None
@@ -255,8 +396,54 @@ async fn token(
         "refresh_token": refresh,
         "scope": "openid profile email",
     });
+    if let Some(organization) = fake.knobs().active_organization.clone() {
+        answer["active_organization"] = organization.into();
+    }
     if let Some(id_token) = id_token(&fake, nonce) {
         answer["id_token"] = id_token.into();
+    }
+    Json(answer).into_response()
+}
+
+/// The answer to the code of a Log in as session: the person's token naming the member of staff in `act` and the
+/// session in `sid`, `act_as`, no refresh token and no ID token.
+fn act_as_answer(fake: &Fake, session: &str) -> Response {
+    let mode = fake.knobs().act_as;
+    let now = now();
+    let mut claims = json!({
+        "iss": fake.issuer, "sub": SUBJECT, "aud": "organization", "org": ORGANIZATION, "cell": "cell-1",
+        "iat": now, "exp": now + 1800, "auth_time": now, "jti": "jti-1", "client_id": CLIENT_ID,
+        "act": { "sub": STAFF }, "sid": session,
+    });
+    match mode {
+        ActAsMode::WrongSid => claims["sid"] = "0c9b8a7d-0000-4a3b-9c2d-1e0f9a8b7c6d".into(),
+        ActAsMode::NoActor => {
+            claims.as_object_mut().unwrap().remove("act");
+        }
+        ActAsMode::WrongClient => claims["client_id"] = "another-app".into(),
+        ActAsMode::Expired => claims["exp"] = (now - 3600).into(),
+        _ => {}
+    }
+    let key = if mode == ActAsMode::SignedWithOtherKey {
+        OTHER_KEY
+    } else {
+        ISSUER_KEY
+    };
+    let mut answer = json!({
+        "access_token": sign(&claims, key, "issuer-key"),
+        "token_type": "Bearer",
+        "expires_in": 1800,
+        "active_organization": ORGANIZATION,
+        "act_as": { "session": session, "ends_at": "2026-12-16T18:42:00Z" },
+    });
+    match mode {
+        ActAsMode::WithoutActAs => {
+            answer.as_object_mut().unwrap().remove("act_as");
+        }
+        ActAsMode::OtherSession => {
+            answer["act_as"]["session"] = "0c9b8a7d-1111-4a3b-9c2d-1e0f9a8b7c6d".into();
+        }
+        _ => {}
     }
     Json(answer).into_response()
 }
@@ -319,6 +506,7 @@ pub fn sign(claims: &Value, pem: &str, kid: &str) -> String {
 }
 
 async fn userinfo(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> Response {
+    gate(&fake, "userinfo", &headers);
     let bearer = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
@@ -336,6 +524,7 @@ async fn revoke(
     headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
+    gate(&fake, "revocation", &headers);
     if !client_ok(&fake, &headers, &form) {
         return oauth_error("invalid_client");
     }

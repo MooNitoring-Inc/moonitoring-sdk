@@ -5,7 +5,8 @@ use std::time::{Duration, SystemTime};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::{Error, IdTokenClaims, Secret};
+use crate::act_as::ActAsAnswer;
+use crate::{ActAs, Error, IdTokenClaims, Secret};
 
 /// The token endpoint's answer (RFC 6749, section 5.1), as received.
 #[derive(Deserialize)]
@@ -20,6 +21,12 @@ pub(crate) struct TokenResponse {
     id_token: Option<String>,
     #[serde(default)]
     scope: Option<String>,
+    /// The Organization the access token acts in (MooNitoring); absent when the person has several and chose none.
+    #[serde(default)]
+    active_organization: Option<Value>,
+    /// Only for a Log in as session (MooNitoring).
+    #[serde(default)]
+    act_as: Option<ActAsAnswer>,
     #[serde(flatten)]
     other: Map<String, Value>,
 }
@@ -48,6 +55,14 @@ impl TokenResponse {
                 .map(|seconds| now + Duration::from_secs(seconds)),
             scope: self.scope,
             claims: None,
+            active_organization: self
+                .active_organization
+                .as_ref()
+                .and_then(Value::as_str)
+                .filter(|organization| !organization.is_empty())
+                .map(str::to_string),
+            answered_act_as: self.act_as.map(|act_as| act_as.session),
+            act_as: None,
             other: self.other,
         })
     }
@@ -62,6 +77,10 @@ pub struct Tokens {
     expires_at: Option<SystemTime>,
     scope: Option<String>,
     claims: Option<IdTokenClaims>,
+    active_organization: Option<String>,
+    /// The session the answer's `act_as` named, before its token is verified.
+    answered_act_as: Option<String>,
+    act_as: Option<ActAs>,
     other: Map<String, Value>,
 }
 
@@ -103,6 +122,18 @@ impl Tokens {
         self.scope.as_deref().unwrap_or("").split_whitespace()
     }
 
+    /// The Organization the access token acts in, as `access` said (`active_organization`); `None` when the person
+    /// belongs to several and has not chosen one yet: ask them, then
+    /// [`Client::switch_organization`](crate::Client::switch_organization).
+    pub fn active_organization(&self) -> Option<&str> {
+        self.active_organization.as_deref()
+    }
+
+    /// The Log in as session these tokens belong to, verified; `None` for a person's own sign-in.
+    pub fn act_as(&self) -> Option<&ActAs> {
+        self.act_as.as_ref()
+    }
+
     /// Any other member of the token endpoint's answer.
     pub fn extra(&self, name: &str) -> Option<&Value> {
         self.other.get(name)
@@ -110,6 +141,15 @@ impl Tokens {
 
     pub(crate) fn with_claims(mut self, claims: IdTokenClaims) -> Self {
         self.claims = Some(claims);
+        self
+    }
+
+    pub(crate) fn answered_act_as(&self) -> Option<&str> {
+        self.answered_act_as.as_deref()
+    }
+
+    pub(crate) fn with_act_as(mut self, act_as: ActAs) -> Self {
+        self.act_as = Some(act_as);
         self
     }
 }
@@ -121,6 +161,8 @@ impl std::fmt::Debug for Tokens {
             .field("scope", &self.scope)
             .field("has_refresh_token", &self.refresh_token.is_some())
             .field("has_id_token", &self.id_token.is_some())
+            .field("active_organization", &self.active_organization)
+            .field("act_as", &self.act_as)
             .finish_non_exhaustive()
     }
 }
@@ -139,10 +181,8 @@ mod tests {
         let tokens = response.into_tokens(SystemTime::now()).unwrap();
         let shown = format!("{tokens:?}");
         assert!(!shown.contains("at-secret") && !shown.contains("rt-secret"));
-        assert_eq!(
-            tokens.extra("active_organization"),
-            Some(&Value::from("o1"))
-        );
+        assert_eq!(tokens.active_organization(), Some("o1"));
+        assert_eq!(tokens.extra("active_organization"), None);
         assert!(!tokens.expires_within(Duration::from_secs(60)));
         assert!(tokens.expires_within(Duration::from_secs(901)));
 
