@@ -188,8 +188,11 @@ pub(crate) fn error_of(endpoint: &'static str, answer: &Answer) -> Error {
             .map(str::to_string),
         reason: member("reason").map(printable),
         organization: member("organization")
-            .filter(|organization| organization.len() <= 64)
-            .map(printable),
+            .filter(|organization| {
+                (1..=64).contains(&organization.len())
+                    && !organization.chars().any(char::is_control)
+            })
+            .map(str::to_string),
         status: Some(answer.status),
     }))
 }
