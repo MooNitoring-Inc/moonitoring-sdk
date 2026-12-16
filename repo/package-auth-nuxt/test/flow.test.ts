@@ -756,11 +756,19 @@ describe('the size of the session', () => {
 describe('the issuer\'s keys', () => {
   interface Scenario {
     name: string
+    path?: 'refresh' | 'verify'
     cache: 'empty' | 'fresh' | 'stale'
     keys_endpoint: FakeIssuer['knobs']['keysEndpoint']
     token_key: 'issuer-key' | 'new-key'
     no_id_token?: boolean
-    expect: { result: 'verified' | 'keys_unavailable' | 'unknown_key', grant_sent: boolean, tokens_in_error?: boolean, keys_calls: number }
+    times?: number
+    expect: {
+      result: 'verified' | 'keys_unavailable' | 'unknown_key'
+      grant_sent?: boolean
+      refresh_token_in_error?: boolean
+      keys_calls: number
+      keys_calls_after?: number
+    }
   }
 
   const calls = (path: string) => fake.knobs.gateSeen.filter(call => call.path === path).length
@@ -768,7 +776,10 @@ describe('the issuer\'s keys', () => {
   /** An Organization token of the test app, signed with `key`. */
   const organizationToken = (key: 'issuer-key' | 'new-key') => fake.sign(claimsOf(), key === 'new-key' ? 'new-key' : 'issuer')
 
-  it.each((keyCache.scenarios as Scenario[]).map(scenario => [scenario.name, scenario] as const))('%s', async (_, scenario) => {
+  // The `verify` scenarios are the call that verifies an ID token the app holds: Rust's and Python's only.
+  const refreshes = (keyCache.scenarios as Scenario[]).filter(scenario => (scenario.path ?? 'refresh') === 'refresh')
+
+  it.each(refreshes.map(scenario => [scenario.name, scenario] as const))('%s', async (_, scenario) => {
     await restart({ timeoutMs: 300, ...(scenario.cache === 'stale' ? { keysMaxAge: 0 } : {}), ...(scenario.no_id_token ? { scopes: [] } : {}) })
     if (scenario.no_id_token) {
       fake.knobs.idToken = 'none'
@@ -784,19 +795,55 @@ describe('the issuer\'s keys', () => {
     if (scenario.no_id_token) fake.knobs.accessToken = await organizationToken(scenario.token_key)
     fake.knobs.gateSeen = []
     const wanted = scenario.expect
-    const refresh = handlers.auth.refresh(sent, { expectedSubject: SUBJECT })
-    if (wanted.result === 'verified') {
-      expect((await refresh).subject).toBe(SUBJECT)
+    let grants = 0
+    for (let time = 0; time < (scenario.times ?? 1); time += 1) {
+      if (time === 1) {
+        expect(calls('/jwks')).toBe(wanted.keys_calls)
+        grants += calls('/token')
+        fake.knobs.gateSeen = []
+      }
+      const refresh = handlers.auth.refresh(sent, { expectedSubject: SUBJECT })
+      if (wanted.result === 'verified') {
+        const tokens = await refresh
+        expect(tokens.subject).toBe(SUBJECT)
+        sent = tokens.refreshToken!
+        continue
+      }
+      const error = await refresh.then(() => undefined, (failure: unknown) => failure as { code: string, rotatedRefreshToken?: string })
+      expect(error?.code).toBe(wanted.result)
+      if (wanted.refresh_token_in_error) {
+        expect(error?.rotatedRefreshToken).toMatch(/^refresh-/)
+        expect(error?.rotatedRefreshToken).not.toBe(sent)
+      }
+      else {
+        expect(error?.rotatedRefreshToken).toBeUndefined()
+      }
     }
-    else {
-      const error = await refresh.then(() => undefined, (failure: unknown) => failure as { code: string, tokens?: { refreshToken?: string } })
-      expect(error?.code).toBe(wanted.result === 'keys_unavailable' ? 'keys_unavailable' : scenario.no_id_token ? 'access_token_invalid' : 'id_token_unknown_key')
-      if (wanted.tokens_in_error) expect(error?.tokens?.refreshToken).toMatch(/^refresh-/)
-      if (wanted.tokens_in_error) expect(error?.tokens?.refreshToken).not.toBe(sent)
-      else expect(error?.tokens).toBeUndefined()
-    }
-    expect(calls('/token') > 0).toBe(wanted.grant_sent)
-    expect(calls('/jwks')).toBe(wanted.keys_calls)
+    expect(grants + calls('/token') > 0).toBe(wanted.grant_sent)
+    expect(calls('/jwks')).toBe((scenario.times ?? 1) > 1 ? wanted.keys_calls_after : wanted.keys_calls)
+  })
+
+  it('sends one grant for renewals that ask at the same time, and all of them get its token', async () => {
+    fake.knobs.expiresIn = 30
+    await signIn()
+    fake.knobs.gateSeen = []
+    const answers = await Promise.all(Array.from({ length: 5 }, () => browse('/api/token')))
+    expect(calls('/token')).toBe(1)
+    for (const answer of answers) expect(await answer.json()).toEqual({ token: 'access-1' })
+  })
+
+  it('sends one grant for renewals after a 503, and they share its answer', async () => {
+    await restart({ keysMaxAge: 0 })
+    fake.knobs.expiresIn = 30
+    await signIn()
+    fake.knobs.keysEndpoint = '503'
+    fake.knobs.tokenKey = 'new-key'
+    expect((await browse('/api/token')).status).toBe(503)
+    fake.knobs.keysEndpoint = 'ok'
+    fake.knobs.gateSeen = []
+    const answers = await Promise.all(Array.from({ length: 4 }, () => browse('/api/token')))
+    expect(calls('/token')).toBe(1)
+    for (const answer of answers) expect(await answer.json()).toEqual({ token: 'access-2' })
   })
 
   it('answers a renewal whose keys cannot be fetched 503, keeps the rotated refresh token, and renews with it next', async () => {
@@ -833,5 +880,22 @@ describe('the issuer\'s keys', () => {
     expect(callback.status).toBe(503)
     expect(await session()).toEqual(SIGNED_OUT)
     expect(fake.knobs.gateSeen.some(call => call.path === '/token')).toBe(false)
+  })
+
+  it('revokes the refresh token a sign-in rotated to when its answer cannot be verified, and answers 503', async () => {
+    await restart({ keysMaxAge: 0 })
+    // A first sign-in fills the key cache; then another browser signs in.
+    await signIn()
+    jar.clear()
+    fake.knobs.revoked = []
+    fake.knobs.keysEndpoint = '503'
+    fake.knobs.tokenKey = 'new-key'
+    // Its exchange is answered, and its ID token's key cannot be fetched.
+    const callback = await signIn()
+    expect(callback.status).toBe(503)
+    expect(await errorCode(callback)).toBe('keys_unavailable')
+    expect(fake.knobs.revoked).toEqual(['refresh-0'])
+    expect(fake.knobs.revocationHints.at(-1)).toBe('refresh_token')
+    expect(await session()).toEqual(SIGNED_OUT)
   })
 })

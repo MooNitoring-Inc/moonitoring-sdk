@@ -74,10 +74,12 @@ with a `configuration` error, rather than a cookie the browser would drop.
 ## When the keys cannot be fetched
 
 **A failing keys endpoint never signs the person out.** Keys missing or older than `keysMaxAge` are fetched before a
-renewal or a switch; a failure keeps the last good keys. When the new tokens cannot be verified for want of keys, the
-module keeps the new refresh token (the issuer already rotated it), marks the access token to renew, and answers the
-request 503: the next request renews and verifies again. At a sign-in it answers 503 and keeps nothing, so the person
-starts again.
+renewal or a switch; a failure keeps the last good keys and pauses refetching, so an outage costs no waiting. When
+the new tokens cannot be verified for want of keys, the module keeps **only** the refresh token the issuer rotated
+to, marks the access token to renew, and answers the request 503: the next request renews and verifies again. At a
+sign-in it revokes that refresh token, keeps nothing and answers 503, so the person starts again. **Renewals of one
+session run one at a time**: requests that ask while one runs wait for it and share its answer, so a burst of
+requests never sends one refresh token twice.
 
 ## Routes
 

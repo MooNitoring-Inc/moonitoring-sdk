@@ -66,10 +66,11 @@ export interface FakeIssuer {
     /** The access token of a person's sign-in or renewal, instead of `access-<n>`. */
     accessToken?: string
     /**
-     * How the keys endpoint answers: `ok_old` (the default) publishes `issuer-key`, `ok` also `new-key`; a status;
+     * How the keys endpoint answers: `ok_old` (the default) publishes `issuer-key`, `ok` also `new-key`, `ok_new` only
+     * `new-key`; a status;
      * `timeout` never answers; `unreachable` closes the connection.
      */
-    keysEndpoint: 'ok' | 'ok_old' | '503' | '429' | '401' | 'timeout' | 'unreachable'
+    keysEndpoint: 'ok' | 'ok_old' | 'ok_new' | '503' | '429' | '401' | 'timeout' | 'unreachable'
     /** The key that signs the ID tokens of the `good` mode: `issuer-key`, or `new-key`, which `ok` alone publishes. */
     tokenKey: 'issuer-key' | 'new-key'
     /** A switch leaves `activeOrganization` as the knob says, instead of the Organization asked for. */
@@ -207,6 +208,7 @@ export async function startFakeIssuer(): Promise<FakeIssuer> {
         if (knobs.keysEndpoint === 'unreachable') return request.socket.destroy()
         if (knobs.keysEndpoint === '401') return json(401, { error: 'invalid_client' })
         if (knobs.keysEndpoint === '503' || knobs.keysEndpoint === '429') return json(Number(knobs.keysEndpoint), {})
+        if (knobs.keysEndpoint === 'ok_new') return json(200, { keys: [NEW_JWK] })
         return json(200, { keys: knobs.keysEndpoint === 'ok' ? [ISSUER_JWK, NEW_JWK] : [ISSUER_JWK] })
       case '/userinfo':
         if (request.headers.authorization !== `Bearer access-${knobs.refreshCounter}`) return json(401, {})

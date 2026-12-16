@@ -148,12 +148,26 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
    */
   const keepRotatedRefreshToken = async (event: H3Event, error: unknown) => {
     if (!(error instanceof MoonitoringAuthError) || error.code !== 'keys_unavailable') return
-    const rotated = error.tokens?.refreshToken
+    const rotated = error.rotatedRefreshToken
     if (rotated) {
       await (await sessionOf(event)).update({ refreshToken: rotated, expiresAt: 0 })
       await ensureFits(event)
     }
     throw keysUnavailableError()
+  }
+
+  /**
+   * One renewal at a time per refresh token: requests that ask while one runs (a burst after a 503, a page that loads
+   * many things) wait for it and share its answer, so one refresh token is never sent twice.
+   */
+  const renewals = new Map<string, Promise<Tokens>>()
+  const renewOnce = (refreshToken: string, options: Parameters<MoonitoringAuth['refresh']>[1]): Promise<Tokens> => {
+    let renewal = renewals.get(refreshToken)
+    if (!renewal) {
+      renewal = auth.refresh(refreshToken, options).finally(() => renewals.delete(refreshToken))
+      renewals.set(refreshToken, renewal)
+    }
+    return renewal
   }
 
   const ensureFits = async (event: H3Event) => {
@@ -210,7 +224,7 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
     }
     let tokens: Tokens
     try {
-      tokens = await auth.refresh(data.refreshToken, { expectedSubject: data.user.sub, requireSubject: data.subjectFromAccessToken })
+      tokens = await renewOnce(data.refreshToken, { expectedSubject: data.user.sub, requireSubject: data.subjectFromAccessToken })
     }
     catch (error) {
       await keepRotatedRefreshToken(event, error)
@@ -280,8 +294,11 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
         tokens = await auth.finishSignIn(pending, getRequestURL(event).searchParams)
       }
       catch (error) {
-        // The person starts again: nothing of this sign-in is kept.
-        if (error instanceof MoonitoringAuthError && error.code === 'keys_unavailable') throw keysUnavailableError()
+        // The person is not signed in and starts again: the refresh token the exchange rotated to is revoked, not kept.
+        if (error instanceof MoonitoringAuthError && error.code === 'keys_unavailable') {
+          if (error.rotatedRefreshToken) await revokeQuietly(error.rotatedRefreshToken, 'refresh_token')
+          throw keysUnavailableError()
+        }
         if (error instanceof MoonitoringAuthError) {
           const declined = error.code === 'access_denied' || error.oauthKind === 'access_denied'
           const notAdmitted = error.oauthKind === 'organization_not_admitted'
