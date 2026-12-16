@@ -45,6 +45,9 @@ function isComplete(data: SessionData): data is SessionData & { subjectFromAcces
   return typeof data.subjectFromAccessToken === 'boolean'
 }
 
+/** How long the result of a renewal is shared with the requests that still carry its spent refresh token. */
+const ROTATION_WINDOW_MS = 120_000
+
 /** The largest sealed session cookie: browsers keep cookies of up to 4096 bytes, name and attributes included. */
 const MAX_SEALED_SESSION = 3800
 
@@ -160,14 +163,36 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
    * One renewal at a time per refresh token: requests that ask while one runs (a burst after a 503, a page that loads
    * many things) wait for it and share its answer, so one refresh token is never sent twice.
    */
-  const renewals = new Map<string, Promise<Tokens>>()
+  /**
+   * One renewal per refresh token: the requests that carry it share the renewal running, and, for
+   * `ROTATION_WINDOW_MS` after it, its result, since a request that arrives late still carries the cookie with the
+   * spent refresh token and would otherwise send it again (which revokes the chain). A failure that rotated nothing
+   * is forgotten at once, so the next request tries again. Within one instance of the server.
+   */
+  const renewals = new Map<string, { renewal: Promise<Tokens>, until: number }>()
   const renewOnce = (refreshToken: string, options: Parameters<MoonitoringAuth['refresh']>[1]): Promise<Tokens> => {
-    let renewal = renewals.get(refreshToken)
-    if (!renewal) {
-      renewal = auth.refresh(refreshToken, options).finally(() => renewals.delete(refreshToken))
-      renewals.set(refreshToken, renewal)
+    const now = Date.now()
+    for (const [token, entry] of renewals) {
+      if (entry.until <= now) renewals.delete(token)
     }
-    return renewal
+    const running = renewals.get(refreshToken)
+    if (running) return running.renewal
+    const entry = { renewal: auth.refresh(refreshToken, options), until: Number.POSITIVE_INFINITY }
+    renewals.set(refreshToken, entry)
+    entry.renewal.then(
+      () => {
+        entry.until = Date.now() + ROTATION_WINDOW_MS
+      },
+      (error: unknown) => {
+        if (error instanceof MoonitoringAuthError && error.rotatedRefreshToken !== undefined) {
+          entry.until = Date.now() + ROTATION_WINDOW_MS
+        }
+        else if (renewals.get(refreshToken) === entry) {
+          renewals.delete(refreshToken)
+        }
+      },
+    )
+    return entry.renewal
   }
 
   const ensureFits = async (event: H3Event) => {

@@ -832,6 +832,19 @@ describe('the issuer\'s keys', () => {
     for (const answer of answers) expect(await answer.json()).toEqual({ token: 'access-1' })
   })
 
+  it('shares a finished renewal with a request that arrives late with the spent refresh token', async () => {
+    fake.knobs.expiresIn = 30
+    await signIn()
+    const before = new Map(jar)
+    fake.knobs.gateSeen = []
+    expect(await (await browse('/api/token')).json()).toEqual({ token: 'access-1' })
+    // A request the browser sent before the renewed cookie arrived.
+    jar.clear()
+    for (const [name, value] of before) jar.set(name, value)
+    expect(await (await browse('/api/token')).json()).toEqual({ token: 'access-1' })
+    expect(calls('/token')).toBe(1)
+  })
+
   it('sends one grant for renewals after a 503, and they share its answer', async () => {
     await restart({ keysMaxAge: 0 })
     fake.knobs.expiresIn = 30
