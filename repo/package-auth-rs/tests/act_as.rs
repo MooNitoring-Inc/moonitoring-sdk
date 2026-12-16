@@ -63,6 +63,14 @@ async fn every_wrong_session_token_is_refused() {
         (ActAsMode::WrongIssuer, ActAsError::InvalidToken),
         (ActAsMode::WrongAudience, ActAsError::InvalidToken),
         (ActAsMode::WrongOrganization, ActAsError::InvalidToken),
+        (
+            ActAsMode::OrganizationWithoutActive,
+            ActAsError::InvalidToken,
+        ),
+        (
+            ActAsMode::ActiveWithoutOrganization,
+            ActAsError::InvalidToken,
+        ),
     ] {
         let fake = Fake::start().await;
         fake.knobs().act_as = mode;
@@ -148,4 +156,14 @@ async fn a_renewal_answered_with_the_token_of_a_session_is_refused() {
         .refresh(&moonitoring_auth::Secret::new("refresh-0"))
         .await;
     assert_eq!(refusal(result), ActAsError::Unexpected);
+}
+
+#[tokio::test]
+async fn a_person_with_no_organization_can_be_logged_in_as() {
+    let fake = Fake::start().await;
+    fake.knobs().act_as = ActAsMode::NoOrganization;
+    let tokens = act_as(&fake).await.unwrap();
+    assert_eq!(tokens.active_organization(), None);
+    assert_eq!(tokens.subject(), Some(SUBJECT));
+    assert_eq!(tokens.act_as().unwrap().actor(), STAFF);
 }

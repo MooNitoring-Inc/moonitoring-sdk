@@ -63,6 +63,7 @@ impl TokenResponse {
                 .map(str::to_string),
             answered_act_as: self.act_as.map(|act_as| act_as.session),
             act_as: None,
+            access_subject: None,
             other: self.other,
         })
     }
@@ -81,6 +82,8 @@ pub struct Tokens {
     /// The session the answer's `act_as` named, before its token is verified.
     answered_act_as: Option<String>,
     act_as: Option<ActAs>,
+    /// The person of a verified access token, for a sign-in without an ID token.
+    access_subject: Option<String>,
     other: Map<String, Value>,
 }
 
@@ -129,6 +132,17 @@ impl Tokens {
         self.active_organization.as_deref()
     }
 
+    /// Who signed in: the `sub` of the verified ID token; else, for a Log in as session, the person acted as; else,
+    /// for an app that asks for Organization access only and gets no ID token, the `sub` of the verified access
+    /// token. `None` when the tokens carry nobody this client could verify, such as an opaque access token.
+    pub fn subject(&self) -> Option<&str> {
+        self.claims
+            .as_ref()
+            .map(IdTokenClaims::subject)
+            .or_else(|| self.act_as.as_ref().map(ActAs::subject))
+            .or(self.access_subject.as_deref())
+    }
+
     /// The Log in as session these tokens belong to, verified; `None` for a person's own sign-in.
     pub fn act_as(&self) -> Option<&ActAs> {
         self.act_as.as_ref()
@@ -146,6 +160,11 @@ impl Tokens {
 
     pub(crate) fn answered_act_as(&self) -> Option<&str> {
         self.answered_act_as.as_deref()
+    }
+
+    pub(crate) fn with_access_subject(mut self, subject: String) -> Self {
+        self.access_subject = Some(subject);
+        self
     }
 
     pub(crate) fn with_act_as(mut self, act_as: ActAs) -> Self {

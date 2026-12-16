@@ -66,6 +66,12 @@ pub enum ActAsMode {
     WrongIssuer,
     WrongAudience,
     WrongOrganization,
+    /// A person with no Organization: no `org`, no `active_organization`.
+    NoOrganization,
+    /// `org` in the token, no `active_organization` in the answer.
+    OrganizationWithoutActive,
+    /// `active_organization` in the answer, no `org` in the token.
+    ActiveWithoutOrganization,
 }
 
 /// A code the fake issued.
@@ -107,6 +113,11 @@ pub struct Knobs {
     pub act_as: ActAsMode,
     /// A person's code is answered with the token of a Log in as session.
     pub answer_person_with_act_as: bool,
+    /// A person's code and refreshes are answered with this access token and `active_organization`, and no ID
+    /// token, as for an app that asks for Organization access only.
+    pub access_token: Option<(String, Option<String>)>,
+    /// The `scope` of the last authorization request, when it had one.
+    pub scope_seen: Option<Option<String>>,
 }
 
 impl Default for Knobs {
@@ -131,6 +142,8 @@ impl Default for Knobs {
             discoveries: 0,
             act_as: ActAsMode::Good,
             answer_person_with_act_as: false,
+            access_token: None,
+            scope_seen: None,
         }
     }
 }
@@ -189,6 +202,7 @@ impl Fake {
         assert_eq!(url.path(), "/authorize");
         assert_eq!(query["response_type"], "code");
         assert_eq!(query["code_challenge_method"], "S256");
+        self.knobs().scope_seen = Some(query.get("scope").cloned());
         let code = self.issue(&query, None);
         let mut answer = url::form_urlencoded::Serializer::new(String::new());
         answer
@@ -395,6 +409,15 @@ async fn token(
         _ => return oauth_error("unsupported_grant_type"),
     };
     let refresh = format!("refresh-{}", fake.knobs().refresh_counter);
+    if let Some((access_token, active_organization)) = fake.knobs().access_token.clone() {
+        let mut answer = json!({
+            "access_token": access_token, "token_type": "Bearer", "expires_in": 900, "refresh_token": refresh,
+        });
+        if let Some(organization) = active_organization {
+            answer["active_organization"] = organization.into();
+        }
+        return Json(answer).into_response();
+    }
     let mut answer = json!({
         "access_token": format!("access-for-{SUBJECT}"),
         "token_type": "Bearer",
@@ -431,6 +454,10 @@ fn act_as_answer(fake: &Fake, session: &str) -> Response {
         ActAsMode::WrongIssuer => claims["iss"] = "https://evil.example".into(),
         ActAsMode::WrongAudience => claims["aud"] = "client".into(),
         ActAsMode::WrongOrganization => claims["org"] = OTHER_ORGANIZATION.into(),
+        ActAsMode::NoOrganization | ActAsMode::ActiveWithoutOrganization => {
+            claims.as_object_mut().unwrap().remove("org");
+            claims.as_object_mut().unwrap().remove("cell");
+        }
         _ => {}
     }
     let key = if mode == ActAsMode::SignedWithOtherKey {
@@ -451,6 +478,12 @@ fn act_as_answer(fake: &Fake, session: &str) -> Response {
         }
         ActAsMode::OtherSession => {
             answer["act_as"]["session"] = "0c9b8a7d-1111-4a3b-9c2d-1e0f9a8b7c6d".into();
+        }
+        ActAsMode::NoOrganization | ActAsMode::OrganizationWithoutActive => {
+            answer
+                .as_object_mut()
+                .unwrap()
+                .remove("active_organization");
         }
         _ => {}
     }
@@ -541,4 +574,44 @@ async fn revoke(
         fake.knobs().revoked.push(token.clone());
     }
     StatusCode::OK.into_response()
+}
+
+/// The access token of a case of `testdata/access-tokens.json`, and the `active_organization` of its answer.
+pub fn access_token_case(fake: &Fake, case: &Value) -> (String, Option<String>) {
+    let active = case["active_organization"].as_str().map(str::to_string);
+    if let Some(opaque) = case.get("opaque").and_then(Value::as_str) {
+        return (opaque.to_string(), active);
+    }
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../../testdata/access-tokens.json")).unwrap();
+    let mut claims = fixture["base"].as_object().unwrap().clone();
+    for (name, value) in case["claims"].as_object().unwrap() {
+        claims.insert(name.clone(), value.clone());
+    }
+    let now = now() as i64;
+    let claims: serde_json::Map<String, Value> = claims
+        .into_iter()
+        .filter(|(_, value)| !value.is_null())
+        .map(|(name, value)| {
+            let value = match value.as_str() {
+                Some("$issuer") => Value::from(fake.issuer.clone()),
+                Some("$client_id") => Value::from(CLIENT_ID),
+                Some("$now") => Value::from(now),
+                Some(text) if text.starts_with("$now+") => {
+                    Value::from(now + text[5..].parse::<i64>().unwrap())
+                }
+                Some(text) if text.starts_with("$now-") => {
+                    Value::from(now - text[5..].parse::<i64>().unwrap())
+                }
+                _ => value,
+            };
+            (name, value)
+        })
+        .collect();
+    let key = if case.get("signed_by").and_then(Value::as_str) == Some("other") {
+        OTHER_KEY
+    } else {
+        ISSUER_KEY
+    };
+    (sign(&Value::Object(claims), key, "issuer-key"), active)
 }

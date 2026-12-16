@@ -64,6 +64,16 @@ let tokens = client.switch_organization(tokens.refresh_token().unwrap(), &organi
 A switch is a refresh that names the Organization (`organization_id`): the refresh token rotates, so keep the new one.
 A plain `refresh` keeps the Organization of the chain. `WebSession` keeps it too (`active_organization()`).
 
+**An app that asks for Organization access only** names no scope: `ClientConfig::scopes(Vec::<String>::new())`. The
+address then has no `scope` and no `nonce`, and the answer no ID token. The access token is verified instead (the
+issuer's key, an Organization token for this app, `org` equal to the answer's Organization, both absent for a person
+who has none) and gives `tokens.subject()`; `WebSession::from_sign_in` takes the person from it. One that is not
+valid is refused with `Error::InvalidAccessToken`; an opaque token of another issuer is left unread.
+
+**The app's own data** goes in the sealed session with the tokens, and stays through every renewal:
+`session.with_app_data(&my_data)?` and `session.app_data::<MyData>()`, for anything that serializes, such as the id of
+the sign-in. Keep it small: the whole session must fit in a cookie, and `seal_session` refuses one that does not.
+
 ## Refusals
 
 **What the issuer refuses comes back with its own code**: `Error::OAuth(OAuthError)`, with `error()` as received,
@@ -131,6 +141,24 @@ address of its own** gives the metadata instead of discovering it:
 (it names the configured issuer, and only `https` endpoints) and must announce
 `authorization_response_iss_parameter_supported`, so that a callback without `iss` is refused.
 
+## A development issuer in Docker
+
+**Plain `http` is accepted only to this computer** (`127.0.0.1`, `[::1]`, `localhost`), issuer and endpoints alike,
+so a token never crosses a network in clear. To reach a development issuer in Docker or on another machine, run a
+relay that listens on `127.0.0.1` where the app runs and forwards to it, such as socat in the network namespace of
+the app's container:
+
+```yaml
+access-loopback:
+  image: alpine/socat
+  command: ["TCP-LISTEN:8100,fork,reuseaddr,bind=127.0.0.1", "TCP:host.docker.internal:8100"]
+app:
+  network_mode: service:access-loopback
+```
+
+The issuer is then `http://127.0.0.1:8100`, which must be the `iss` the development issuer writes. Its discovery
+document must name endpoints on the loopback too, or give the metadata yourself with `Client::with_metadata`.
+
 ## Public API
 
 | | |
@@ -140,11 +168,11 @@ address of its own** gives the metadata instead of discovering it:
 | `AuthorizationOptions` | `redirect_uri`, `scopes`, `prompt`, `login_hint`, `param`, `act_as` |
 | `AuthorizationRequest`, `PendingAuthorization` | the address for the browser, and what the callback needs (`restore` rebuilds it, `for_act_as` marks a Log in as sign-in) |
 | `CallbackParams` | `from_query`, `from_url`: a repeated parameter is refused |
-| `Tokens`, `IdTokenClaims`, `UserInfo`, `ActAs` | results; `Tokens` never shows a token in `Debug`; `active_organization()`, `act_as()` |
+| `Tokens`, `IdTokenClaims`, `UserInfo`, `ActAs` | results; `Tokens` never shows a token in `Debug`; `subject()`, `active_organization()`, `act_as()` |
 | `Secret`, `Pkce`, `Issuer`, `Environment`, `ProviderMetadata` | values; `ProviderMetadata::from_json` |
 | `HeaderSource`, `HeaderFuture` | headers made before every call |
 | `native`: `NativeSignIn`, `Client::sign_in_with_browser`, `LoopbackListener`, `Browser`, `SystemBrowser` | the native flow (RFC 8252) |
-| `web`: `CookieSealer`, `WebSession`, `safe_return_to` | the web flow; `WebSession::active_organization`, `act_as`, `has_ended`, `revocation` |
+| `web`: `CookieSealer`, `WebSession`, `safe_return_to` | the web flow; `WebSession::active_organization`, `act_as`, `has_ended`, `revocation`, `with_app_data`, `app_data` |
 | `Error`, `OAuthError`, `OAuthErrorKind`, `CallbackError`, `IdTokenError`, `ActAsError` | why something was refused |
 
 **What is refused**: a wrong or missing `state` (compared in constant time), a repeated parameter, an `iss` of another

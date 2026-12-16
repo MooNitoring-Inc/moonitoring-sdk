@@ -48,6 +48,7 @@
 //! # }
 //! ```
 
+mod access_token;
 mod act_as;
 mod authorization;
 mod callback;

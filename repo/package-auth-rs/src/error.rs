@@ -57,6 +57,10 @@ pub enum Error {
     /// The ID token was refused.
     #[error("the ID token was refused: {0}")]
     IdToken(#[from] IdTokenError),
+    /// A sign-in without an ID token got an access token that is not one the issuer signed for this app: another
+    /// issuer, audience, app or Organization than the answer's, expired, or signed with an unknown key.
+    #[error("the access token is not one the issuer signed for this app")]
+    InvalidAccessToken,
     /// A Log in as sign-in, or its session, was refused.
     #[error("the Log in as session was refused: {0}")]
     ActAs(#[from] ActAsError),

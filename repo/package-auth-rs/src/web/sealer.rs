@@ -261,6 +261,7 @@ mod tests {
         assert_eq!(opened.active_organization(), None);
         assert!(opened.act_as().is_none());
         assert!(!opened.has_ended());
+        assert_eq!(opened.app_data::<serde_json::Value>(), None);
     }
 
     #[test]
