@@ -60,6 +60,9 @@ async fn every_wrong_session_token_is_refused() {
         (ActAsMode::WrongClient, ActAsError::InvalidToken),
         (ActAsMode::Expired, ActAsError::InvalidToken),
         (ActAsMode::SignedWithOtherKey, ActAsError::InvalidToken),
+        (ActAsMode::WrongIssuer, ActAsError::InvalidToken),
+        (ActAsMode::WrongAudience, ActAsError::InvalidToken),
+        (ActAsMode::WrongOrganization, ActAsError::InvalidToken),
     ] {
         let fake = Fake::start().await;
         fake.knobs().act_as = mode;

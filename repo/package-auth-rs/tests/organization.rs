@@ -90,18 +90,26 @@ async fn a_refused_switch_says_why_and_the_old_refresh_token_still_works() {
 async fn an_organization_id_that_is_not_a_uuid_is_never_sent() {
     let fake = Fake::start().await;
     let (client, tokens) = signed_in(&fake).await;
-    for bad in [
-        "",
-        "farm-1",
-        "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5",
-        "6f1c2d3e&x=1",
-    ] {
+    let ids: serde_json::Value =
+        serde_json::from_str(include_str!("../../../testdata/organization-ids.json")).unwrap();
+    for bad in ids["invalid"].as_array().unwrap() {
+        let bad = bad.as_str().unwrap();
         let result = client
             .switch_organization(tokens.refresh_token().unwrap(), bad)
             .await;
         assert!(matches!(result, Err(Error::Configuration(_))), "{bad}");
     }
     assert!(fake.knobs().switches.is_empty());
+    let mut refresh_token = tokens.refresh_token().unwrap().clone();
+    for good in ids["valid"].as_array().unwrap() {
+        let good = good.as_str().unwrap();
+        let switched = client
+            .switch_organization(&refresh_token, good)
+            .await
+            .unwrap();
+        assert_eq!(switched.active_organization(), Some(good));
+        refresh_token = switched.refresh_token().unwrap().clone();
+    }
 }
 
 #[tokio::test]

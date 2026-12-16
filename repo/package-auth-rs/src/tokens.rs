@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::act_as::ActAsAnswer;
+use crate::act_as::{ActAsAnswer, is_uuid};
 use crate::{ActAs, Error, IdTokenClaims, Secret};
 
 /// The token endpoint's answer (RFC 6749, section 5.1), as received.
@@ -59,7 +59,7 @@ impl TokenResponse {
                 .active_organization
                 .as_ref()
                 .and_then(Value::as_str)
-                .filter(|organization| !organization.is_empty())
+                .filter(|organization| is_uuid(organization))
                 .map(str::to_string),
             answered_act_as: self.act_as.map(|act_as| act_as.session),
             act_as: None,
@@ -122,8 +122,8 @@ impl Tokens {
         self.scope.as_deref().unwrap_or("").split_whitespace()
     }
 
-    /// The Organization the access token acts in, as `access` said (`active_organization`); `None` when the person
-    /// belongs to several and has not chosen one yet: ask them, then
+    /// The Organization the access token acts in, as `access` said (`active_organization`, kept only when it is a
+    /// UUID); `None` when the person belongs to several and has not chosen one yet: ask them, then
     /// [`Client::switch_organization`](crate::Client::switch_organization).
     pub fn active_organization(&self) -> Option<&str> {
         self.active_organization.as_deref()
@@ -175,13 +175,17 @@ mod tests {
     fn only_bearer_tokens_are_accepted_and_debug_shows_none() {
         let response: TokenResponse = serde_json::from_value(serde_json::json!({
             "access_token": "at-secret", "token_type": "Bearer", "expires_in": 900,
-            "refresh_token": "rt-secret", "active_organization": "o1"
+            "refresh_token": "rt-secret",
+            "active_organization": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"
         }))
         .unwrap();
         let tokens = response.into_tokens(SystemTime::now()).unwrap();
         let shown = format!("{tokens:?}");
         assert!(!shown.contains("at-secret") && !shown.contains("rt-secret"));
-        assert_eq!(tokens.active_organization(), Some("o1"));
+        assert_eq!(
+            tokens.active_organization(),
+            Some("6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f")
+        );
         assert_eq!(tokens.extra("active_organization"), None);
         assert!(!tokens.expires_within(Duration::from_secs(60)));
         assert!(tokens.expires_within(Duration::from_secs(901)));
@@ -191,5 +195,31 @@ mod tests {
         }))
         .unwrap();
         assert!(response.into_tokens(SystemTime::now()).is_err());
+    }
+
+    /// The Organization ids every package of the SDK accepts and drops.
+    const ORGANIZATION_IDS: &str = include_str!("../../../testdata/organization-ids.json");
+
+    #[test]
+    fn an_active_organization_that_is_not_a_uuid_is_dropped() {
+        let ids: Value = serde_json::from_str(ORGANIZATION_IDS).unwrap();
+        let active = |id: &Value| {
+            let response: TokenResponse = serde_json::from_value(serde_json::json!({
+                "access_token": "at", "token_type": "Bearer", "active_organization": id
+            }))
+            .unwrap();
+            response
+                .into_tokens(SystemTime::now())
+                .unwrap()
+                .active_organization()
+                .map(str::to_string)
+        };
+        for id in ids["valid"].as_array().unwrap() {
+            assert_eq!(active(id).as_deref(), id.as_str(), "{id}");
+        }
+        for id in ids["invalid"].as_array().unwrap() {
+            assert_eq!(active(id), None, "{id}");
+        }
+        assert_eq!(active(&Value::from(7)), None);
     }
 }

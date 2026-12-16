@@ -53,8 +53,8 @@ let session_cookie = sealer.seal_session(&WebSession::from_sign_in(&tokens)?)?;
 
 ## The Organization
 
-**The tokens say which Organization they act in**: `tokens.active_organization()`. It is `None` when the person
-belongs to several and has not chosen; the app asks which one and switches to it:
+**The tokens say which Organization they act in**: `tokens.active_organization()`, a UUID as the contract says
+(anything else is dropped). It is `None` when the person belongs to several and has not chosen; the app asks which one and switches to it:
 
 ```rust
 let tokens = client.switch_organization(tokens.refresh_token().unwrap(), &organization_id).await?;
@@ -100,8 +100,8 @@ let tokens = client.finish_sign_in(&pending, &callback).await?;
 let act_as = tokens.act_as().unwrap(); // session(), subject() the person, actor() the staff member, ends_at()
 ```
 
-The session's access token is verified: signed by the issuer, for this app, for this session, with the member of
-staff in `act`. It has **no refresh token** and is never renewed: `WebSession::has_ended()` says when it is over, and
+The session's access token is verified: signed by the issuer, an Organization token (`aud`) of the answer's
+Organization (`org`), for this app, for this session, with the member of staff in `act`. It has **no refresh token** and is never renewed: `WebSession::has_ended()` says when it is over, and
 `WebSession::revocation()` gives the access token to revoke at "End" (the refresh token for a person's session). A
 person's sign-in that comes back with a session's token, or the reverse, is refused (`Error::ActAs`).
 
@@ -123,10 +123,13 @@ let config = ClientConfig::new("my-app")
     });
 ```
 
-A fixed header goes in `ClientConfig::header(name, Secret::new(value))`. **A server that reaches the issuer's
-endpoints at an address of its own** gives the metadata instead of discovering it:
-`Client::with_metadata(config, ProviderMetadata::from_json(document)?)`. The document is checked as a discovered one:
-it names the configured issuer, and only `https` endpoints.
+A fixed header goes in `ClientConfig::header(name, Secret::new(value))`; a source's header replaces a fixed one of
+the same name. **Neither may set `Authorization`, `Host`, `Content-Length` or `Content-Type`**, which the client sets
+itself: a gate's credential goes in `Proxy-Authorization`. **A server that reaches the issuer's endpoints at an
+address of its own** gives the metadata instead of discovering it:
+`Client::with_metadata(config, ProviderMetadata::from_json(document)?)`. The document is checked as a discovered one
+(it names the configured issuer, and only `https` endpoints) and must announce
+`authorization_response_iss_parameter_supported`, so that a callback without `iss` is refused.
 
 ## Public API
 
@@ -149,8 +152,9 @@ issuer or a missing one when the issuer announces it (RFC 9207), an ID token wit
 `iss` or `aud`, several audiences without this client as `azp`, expired or not yet valid, without `iat`, signed with
 an unknown key, `none` or a shared secret, a discovery document of another issuer or with plain-http endpoints, a
 redirect from any endpoint, an answer larger than 256 KiB, a return path to another site, an Organization id or a
-Log in as session that is not a UUID, a Log in as token that is not the session's (another `sid`, another
-`client_id`, no `act`, expired, an unknown key), a person's sign-in answered with a session's token and the reverse.
+Log in as session that is not a UUID, a Log in as token that is not the session's (another `iss`, `aud`, `org`,
+`sid` or `client_id`, no `act`, expired, an unknown key), a person's sign-in or renewal answered with a session's
+token and the reverse, a header the client sets itself, and given metadata that does not announce `iss`.
 
 ## Layout
 

@@ -66,8 +66,17 @@ impl Client {
     /// Builds the client with metadata the application keeps itself instead of discovering it
     /// ([`ProviderMetadata::from_json`]), for a server that reaches the issuer's endpoints at an address of its own
     /// while the tokens keep the issuer's name. The document is checked as a discovered one: it names the configured
-    /// issuer exactly, and only `https` endpoints. Nothing is fetched now.
+    /// issuer exactly, and only `https` endpoints, and must announce `iss` in its answers
+    /// (`authorization_response_iss_parameter_supported`). Nothing is fetched now.
     pub fn with_metadata(config: ClientConfig, metadata: ProviderMetadata) -> Result<Self, Error> {
+        // The callback's `iss` is what ties an answer to this issuer (RFC 9207): metadata the application wrote
+        // must announce it, so that an answer without one is refused.
+        if !metadata.authorization_response_iss_parameter_supported() {
+            return Err(Error::Discovery(
+                "the given metadata must announce authorization_response_iss_parameter_supported"
+                    .into(),
+            ));
+        }
         let http = Self::http_of(&config)?;
         let metadata = metadata.check(config.issuer_of())?;
         Self::built(config, metadata, http)
@@ -171,6 +180,7 @@ impl Client {
                 let verified = act_as::verify(
                     tokens.access_token(),
                     launched,
+                    tokens.active_organization(),
                     &self.expected(None),
                     &self.keys,
                     &self.http,

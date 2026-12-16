@@ -68,6 +68,10 @@ struct SessionClaims {
     sub: String,
     exp: u64,
     #[serde(default)]
+    aud: Option<crate::Audience>,
+    #[serde(default)]
+    org: Option<String>,
+    #[serde(default)]
     sid: Option<String>,
     #[serde(default)]
     client_id: Option<String>,
@@ -85,12 +89,16 @@ pub(crate) fn is_uuid(value: &str) -> bool {
         })
 }
 
+/// The audience of a person's Organization token.
+const ORGANIZATION_AUDIENCE: &str = "organization";
+
 /// Verifies the access token of the Log in as session `session`: the issuer's signature (with the algorithms of
-/// ID tokens), `iss`, `exp` and `nbf`, `sid` the session, `client_id` this app, a person in `sub` and a member of
-/// staff in `act`.
+/// ID tokens), `iss`, `exp` and `nbf`, `sid` the session, `client_id` this app, a person in `sub`, a member of
+/// staff in `act`, `aud` an Organization token's and `org` the answer's `active_organization`.
 pub(crate) async fn verify(
     token: &Secret,
     session: &str,
+    active_organization: Option<&str>,
     expected: &Expected<'_>,
     keys: &JwksCache,
     http: &Http,
@@ -113,7 +121,15 @@ pub(crate) async fn verify(
         .map_err(|_| invalid())?
         .claims;
     let actor = claims.act.map(|act| act.sub).unwrap_or_default();
-    if claims.sid.as_deref() != Some(session)
+    let organization_token = match &claims.aud {
+        Some(crate::Audience::One(audience)) => audience == ORGANIZATION_AUDIENCE,
+        Some(crate::Audience::Many(audiences)) => audiences == &[ORGANIZATION_AUDIENCE],
+        None => false,
+    };
+    if !organization_token
+        || claims.org.is_none()
+        || claims.org.as_deref() != active_organization
+        || claims.sid.as_deref() != Some(session)
         || claims.client_id.as_deref() != Some(expected.client_id)
         || claims.sub.is_empty()
         || actor.is_empty()

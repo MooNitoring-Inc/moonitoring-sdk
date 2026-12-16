@@ -63,6 +63,9 @@ pub enum ActAsMode {
     WrongClient,
     Expired,
     SignedWithOtherKey,
+    WrongIssuer,
+    WrongAudience,
+    WrongOrganization,
 }
 
 /// A code the fake issued.
@@ -425,6 +428,9 @@ fn act_as_answer(fake: &Fake, session: &str) -> Response {
         }
         ActAsMode::WrongClient => claims["client_id"] = "another-app".into(),
         ActAsMode::Expired => claims["exp"] = (now - 3600).into(),
+        ActAsMode::WrongIssuer => claims["iss"] = "https://evil.example".into(),
+        ActAsMode::WrongAudience => claims["aud"] = "client".into(),
+        ActAsMode::WrongOrganization => claims["org"] = OTHER_ORGANIZATION.into(),
         _ => {}
     }
     let key = if mode == ActAsMode::SignedWithOtherKey {

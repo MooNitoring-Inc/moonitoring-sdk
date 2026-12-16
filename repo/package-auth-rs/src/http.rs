@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use url::Url;
 
+use crate::act_as::is_uuid;
 use crate::config::SharedSource;
 use crate::{Error, OAuthError, Secret};
 
@@ -123,13 +124,23 @@ impl Http {
     }
 }
 
-/// A header of the configuration or of the source, its value marked sensitive.
+/// The headers the client sets itself, which neither a fixed header nor a source may set: a credential of the
+/// issuer, and what frames the request.
+const RESERVED_HEADERS: [&str; 4] = ["authorization", "host", "content-length", "content-type"];
+
+/// A header of the configuration or of the source, its value marked sensitive. A header the client sets itself is
+/// refused: a gate's credential goes in `Proxy-Authorization`.
 fn header(
     name: &str,
     value: &Secret,
 ) -> Result<(reqwest::header::HeaderName, reqwest::header::HeaderValue), Error> {
     let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
         .map_err(|_| Error::Configuration("a header name is not valid".into()))?;
+    if RESERVED_HEADERS.contains(&name.as_str()) {
+        return Err(Error::Configuration(format!(
+            "the header {name} is set by the client itself; a gate's credential goes in Proxy-Authorization"
+        )));
+    }
     let mut value = reqwest::header::HeaderValue::from_str(value.expose())
         .map_err(|_| Error::Configuration("a header value is not valid".into()))?;
     value.set_sensitive(true);
@@ -188,10 +199,7 @@ pub(crate) fn error_of(endpoint: &'static str, answer: &Answer) -> Error {
             .map(str::to_string),
         reason: member("reason").map(printable),
         organization: member("organization")
-            .filter(|organization| {
-                (1..=64).contains(&organization.len())
-                    && !organization.chars().any(char::is_control)
-            })
+            .filter(|organization| is_uuid(organization))
             .map(str::to_string),
         status: Some(answer.status),
     }))
@@ -230,7 +238,7 @@ async fn send(request: reqwest::RequestBuilder, endpoint: &'static str) -> Resul
         .headers()
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok());
+        .and_then(retry_after);
     if response
         .content_length()
         .is_some_and(|length| length > MAX_BODY_BYTES as u64)
@@ -249,6 +257,16 @@ async fn send(request: reqwest::RequestBuilder, endpoint: &'static str) -> Resul
         retry_after,
         body,
     })
+}
+
+/// `Retry-After` as whole seconds: 1 to 10 digits and nothing else, no sign and no date.
+pub(crate) fn retry_after(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if (1..=10).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        value.parse().ok()
+    } else {
+        None
+    }
 }
 
 fn too_large(endpoint: &'static str) -> Error {
@@ -296,7 +314,7 @@ mod tests {
         let retry_after = case
             .pointer("/headers/retry-after")
             .and_then(Value::as_str)
-            .and_then(|value| value.trim().parse().ok());
+            .and_then(retry_after);
         Answer {
             status: case["status"].as_u64().unwrap() as u16,
             retry_after,
