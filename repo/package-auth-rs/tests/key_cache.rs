@@ -193,3 +193,31 @@ async fn a_web_session_keeps_the_rotated_refresh_token_and_renews_at_the_next_re
     assert_eq!(renewed.refresh_token().unwrap().expose(), "refresh-2");
     assert_eq!(renewed.subject(), common::SUBJECT);
 }
+
+#[tokio::test]
+async fn a_header_source_that_fails_at_the_key_fetch_comes_through_and_nothing_is_sent() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let fake = Fake::start().await;
+    let calls = Arc::new(AtomicU32::new(0));
+    let source = {
+        let calls = Arc::clone(&calls);
+        move || {
+            // The discovery passes; the next call, the key fetch, does not.
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if call == 0 {
+                    Ok(Vec::new())
+                } else {
+                    Err(Error::HeaderSource("no ID token for the gate".into()))
+                }
+            }
+        }
+    };
+    let client = Client::discover(fake.config().header_source(source))
+        .await
+        .unwrap();
+    let result = client.refresh(&Secret::new("refresh-0")).await;
+    assert!(matches!(result, Err(Error::HeaderSource(_))), "{result:?}");
+    assert_eq!(fake.knobs().grants, 0, "the refresh token is not spent");
+}

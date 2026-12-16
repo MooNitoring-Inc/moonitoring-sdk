@@ -105,13 +105,18 @@ impl JwksCache {
     }
 
     /// Fetches the keys and records the attempt. Every failure, whatever it is (unreachable, a status such as a
-    /// proxy's 401, an answer that is not a key set), is [`Error::KeysUnavailable`].
+    /// proxy's 401, an answer that is not a key set), is [`Error::KeysUnavailable`]; an error of the application's
+    /// header source is passed on as it came.
     async fn fetch(&self, http: &Http) -> Result<Arc<JwkSet>, Error> {
         let uri = self
             .uri
             .as_ref()
             .ok_or_else(|| Error::Discovery("the issuer publishes no jwks_uri".into()))?;
         let fetched: Result<JwkSet, Error> = http.get_json("jwks", uri, Auth::None).await;
+        // The application's own header source failed: its error, as it came, and no fetch was tried.
+        if let Err(error @ Error::HeaderSource(_)) = fetched {
+            return Err(error);
+        }
         let now = Instant::now();
         let mut state = self.state();
         match fetched {
