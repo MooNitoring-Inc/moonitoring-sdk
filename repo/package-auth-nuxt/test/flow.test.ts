@@ -7,6 +7,7 @@ import { combineHeaders } from '../src/runtime/server/lib/client'
 import { createAuthHandlers, type AuthHandlers, type HandlerConfig } from '../src/runtime/server/lib/handlers'
 import accessTokens from '../../../testdata/access-tokens.json' with { type: 'json' }
 import headerNames from '../../../testdata/headers.json' with { type: 'json' }
+import keyCache from '../../../testdata/key-cache.json' with { type: 'json' }
 import {
   CLIENT_ID, CLIENT_SECRET, ORGANIZATION, OTHER_ORGANIZATION, SESSION, STAFF, startFakeIssuer, SUBJECT,
   type ActAsMode, type FakeIssuer, type IdTokenMode,
@@ -749,5 +750,88 @@ describe('the size of the session', () => {
     fake.knobs.accessToken = 'x'.repeat(4000)
     expect((await switchTo(OTHER_ORGANIZATION)).status).toBe(500)
     expect(await session()).toEqual(SIGNED_OUT)
+  })
+})
+
+describe('the issuer\'s keys', () => {
+  interface Scenario {
+    name: string
+    cache: 'empty' | 'fresh' | 'stale'
+    keys_endpoint: FakeIssuer['knobs']['keysEndpoint']
+    token_key: 'issuer-key' | 'new-key'
+    no_id_token?: boolean
+    expect: { result: 'verified' | 'keys_unavailable' | 'unknown_key', grant_sent: boolean, tokens_in_error?: boolean, keys_calls: number }
+  }
+
+  const calls = (path: string) => fake.knobs.gateSeen.filter(call => call.path === path).length
+
+  /** An Organization token of the test app, signed with `key`. */
+  const organizationToken = (key: 'issuer-key' | 'new-key') => fake.sign(claimsOf(), key === 'new-key' ? 'new-key' : 'issuer')
+
+  it.each((keyCache.scenarios as Scenario[]).map(scenario => [scenario.name, scenario] as const))('%s', async (_, scenario) => {
+    await restart({ timeoutMs: 300, ...(scenario.cache === 'stale' ? { keysMaxAge: 0 } : {}), ...(scenario.no_id_token ? { scopes: [] } : {}) })
+    if (scenario.no_id_token) {
+      fake.knobs.idToken = 'none'
+      fake.knobs.accessToken = await organizationToken('issuer-key')
+    }
+    let sent = 'refresh-0'
+    if (scenario.cache !== 'empty') {
+      expect((await signIn()).status).toBe(302)
+      sent = `refresh-${fake.knobs.refreshCounter}`
+    }
+    fake.knobs.keysEndpoint = scenario.keys_endpoint
+    fake.knobs.tokenKey = scenario.token_key
+    if (scenario.no_id_token) fake.knobs.accessToken = await organizationToken(scenario.token_key)
+    fake.knobs.gateSeen = []
+    const wanted = scenario.expect
+    const refresh = handlers.auth.refresh(sent, { expectedSubject: SUBJECT })
+    if (wanted.result === 'verified') {
+      expect((await refresh).subject).toBe(SUBJECT)
+    }
+    else {
+      const error = await refresh.then(() => undefined, (failure: unknown) => failure as { code: string, tokens?: { refreshToken?: string } })
+      expect(error?.code).toBe(wanted.result === 'keys_unavailable' ? 'keys_unavailable' : scenario.no_id_token ? 'access_token_invalid' : 'id_token_unknown_key')
+      if (wanted.tokens_in_error) expect(error?.tokens?.refreshToken).toMatch(/^refresh-/)
+      if (wanted.tokens_in_error) expect(error?.tokens?.refreshToken).not.toBe(sent)
+      else expect(error?.tokens).toBeUndefined()
+    }
+    expect(calls('/token') > 0).toBe(wanted.grant_sent)
+    expect(calls('/jwks')).toBe(wanted.keys_calls)
+  })
+
+  it('answers a renewal whose keys cannot be fetched 503, keeps the rotated refresh token, and renews with it next', async () => {
+    await restart({ keysMaxAge: 0 })
+    fake.knobs.expiresIn = 30
+    await signIn()
+    fake.knobs.keysEndpoint = '503'
+    fake.knobs.tokenKey = 'new-key'
+    const failed = await browse('/api/token')
+    expect(failed.status).toBe(503)
+    expect(await errorCode(failed)).toBe('keys_unavailable')
+    // The issuer rotated to refresh-1 with that answer; the session keeps it, and the old one is never sent again.
+    fake.knobs.keysEndpoint = 'ok'
+    expect(await (await browse('/api/token')).json()).toEqual({ token: 'access-2' })
+    expect(await session()).toMatchObject({ user: { sub: SUBJECT } })
+  })
+
+  it('answers a switch whose keys cannot be fetched 503 and keeps the rotated refresh token', async () => {
+    await restart({ keysMaxAge: 0 })
+    await signIn()
+    fake.knobs.keysEndpoint = '429'
+    fake.knobs.tokenKey = 'new-key'
+    const failed = await switchTo(OTHER_ORGANIZATION)
+    expect(failed.status).toBe(503)
+    fake.knobs.keysEndpoint = 'ok'
+    // Marked to renew: the next request renews with refresh-1, in the Organization of the switch.
+    expect(await (await browse('/api/token')).json()).toEqual({ token: 'access-2' })
+    expect((await session()).activeOrganization).toBe(OTHER_ORGANIZATION)
+  })
+
+  it('answers 503 at a sign-in whose keys cannot be fetched, and keeps nothing', async () => {
+    fake.knobs.keysEndpoint = '503'
+    const callback = await signIn()
+    expect(callback.status).toBe(503)
+    expect(await session()).toEqual(SIGNED_OUT)
+    expect(fake.knobs.gateSeen.some(call => call.path === '/token')).toBe(false)
   })
 })

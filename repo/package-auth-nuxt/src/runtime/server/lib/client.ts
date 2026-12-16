@@ -34,6 +34,10 @@ export interface AuthConfig {
   actAsEndpoint?: string
   /** Seconds the clocks may disagree on the ID token's times (default 60). */
   clockSkew?: number
+  /** How old the issuer's keys may be before a grant fetches them again, in seconds (default 600). */
+  keysMaxAge?: number
+  /** How long one call to the issuer may take, in milliseconds (default 10 000). */
+  timeoutMs?: number
 }
 
 /** A client of one issuer: discovery once, then sign-ins, refreshes, revocations and userinfo. */
@@ -62,6 +66,8 @@ export function createMoonitoringAuth(config: AuthConfig, fetcher?: Fetch): Moon
     metadata,
     actAsEndpoint: config.actAsEndpoint || undefined,
     clockTolerance: config.clockSkew,
+    keysMaxAge: config.keysMaxAge,
+    timeoutMs: config.timeoutMs,
     fetch: fetcher,
   })
   return {

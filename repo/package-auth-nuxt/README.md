@@ -27,7 +27,7 @@ The secrets come from the environment, never from `nuxt.config`:
 | `NUXT_MOONITORING_AUTH_SESSION_PASSWORD` | at least 32 random characters, the same on every instance; changing it signs everyone out |
 
 Any other option can be set the same way (`NUXT_MOONITORING_AUTH_CLIENT_ID`, `…_REDIRECT_URI`, `…_ENVIRONMENT`,
-`…_ISSUER`, `…_HEADERS` for the header your access to stage needs, `…_ACT_AS_ENDPOINT`, `…_METADATA` as JSON).
+`…_ISSUER`, `…_HEADERS` for the header your access to stage needs, `…_ACT_AS_ENDPOINT`, `…_METADATA` as JSON, `…_KEYS_MAX_AGE` in seconds, 600 by default).
 
 ## In the pages
 
@@ -70,6 +70,14 @@ then `{ sub }` from the access token, verified as this issuer's Organization tok
 refused (400). A renewal or a switch about another person, about nobody, or with an access token that is not valid
 ends the session (401 for a switch). A renewal or switch that makes the session too large for its cookie ends it too,
 with a `configuration` error, rather than a cookie the browser would drop.
+
+## When the keys cannot be fetched
+
+**A failing keys endpoint never signs the person out.** Keys missing or older than `keysMaxAge` are fetched before a
+renewal or a switch; a failure keeps the last good keys. When the new tokens cannot be verified for want of keys, the
+module keeps the new refresh token (the issuer already rotated it), marks the access token to renew, and answers the
+request 503: the next request renews and verifies again. At a sign-in it answers 503 and keeps nothing, so the person
+starts again.
 
 ## Routes
 

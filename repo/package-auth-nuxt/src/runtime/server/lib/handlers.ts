@@ -110,6 +110,11 @@ function refusalData(error: MoonitoringAuthError): Record<string, string> {
   return data
 }
 
+/** The answer while the issuer's keys cannot be fetched: try again later. */
+function keysUnavailableError() {
+  return createError({ statusCode: 503, statusMessage: 'Sign in with MooNitoring is unavailable for a moment. Try again.', data: { code: 'keys_unavailable' } })
+}
+
 /** Refusals of a renewal that end the session: the refresh token is spent or refused. */
 function endsSession(error: unknown): error is MoonitoringAuthError {
   return error instanceof MoonitoringAuthError
@@ -136,6 +141,21 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
    * Fails loudly when the session no longer fits in its cookie (larger tokens after a renewal, say): the session is
    * cleared and a `configuration` error thrown, rather than a cookie the browser would drop without a word.
    */
+  /**
+   * A renewal or a switch whose answer could not be verified for want of the issuer's keys: the issuer already
+   * rotated the refresh token, so the new one is kept, the access token marked to renew (the next request renews and
+   * verifies again), and the request answered 503. Before the grant (no tokens) nothing changes, and still 503.
+   */
+  const keepRotatedRefreshToken = async (event: H3Event, error: unknown) => {
+    if (!(error instanceof MoonitoringAuthError) || error.code !== 'keys_unavailable') return
+    const rotated = error.tokens?.refreshToken
+    if (rotated) {
+      await (await sessionOf(event)).update({ refreshToken: rotated, expiresAt: 0 })
+      await ensureFits(event)
+    }
+    throw keysUnavailableError()
+  }
+
   const ensureFits = async (event: H3Event) => {
     if ((await sealSession(event, sessionConfig)).length <= MAX_SEALED_SESSION) return
     await (await sessionOf(event)).clear()
@@ -193,6 +213,7 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
       tokens = await auth.refresh(data.refreshToken, { expectedSubject: data.user.sub, requireSubject: data.subjectFromAccessToken })
     }
     catch (error) {
+      await keepRotatedRefreshToken(event, error)
       // A refused renewal (revoked, expired, reused, no longer admitted) ends the session; anything else is passed on.
       if (endsSession(error)) {
         if (error.oauthKind === 'organization_not_admitted') await revokeQuietly(data.refreshToken, 'refresh_token')
@@ -259,6 +280,8 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
         tokens = await auth.finishSignIn(pending, getRequestURL(event).searchParams)
       }
       catch (error) {
+        // The person starts again: nothing of this sign-in is kept.
+        if (error instanceof MoonitoringAuthError && error.code === 'keys_unavailable') throw keysUnavailableError()
         if (error instanceof MoonitoringAuthError) {
           const declined = error.code === 'access_denied' || error.oauthKind === 'access_denied'
           const notAdmitted = error.oauthKind === 'organization_not_admitted'
@@ -344,6 +367,7 @@ export function createAuthHandlers(config: HandlerConfig, fetcher?: Fetch): Auth
         })
       }
       catch (error) {
+        await keepRotatedRefreshToken(event, error)
         if (error instanceof MoonitoringAuthError) {
           if (error.code === 'configuration') {
             throw createError({ statusCode: 400, statusMessage: 'The Organization id is not valid.' })
