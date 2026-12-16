@@ -6,7 +6,7 @@ import enum
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .tokens import Tokens
+    from .tokens import RotatedRefreshToken
 
 
 class MoonitoringAuthError(Exception):
@@ -174,13 +174,14 @@ class KeysUnavailableError(MoonitoringAuthError):
     """The issuer's keys could not be fetched, whatever the cause (unreachable, a timeout, a status such as 429, 503 or
     a proxy's 401, a body that is not a key set); the cause is chained.
 
-    ``tokens`` are the new tokens when the grant was already answered: rotated and **not verified**. Keep at least
-    their refresh token (the one sent is spent), for example with ``WebSession.keep_rotated_refresh_token``, and renew
-    again later. ``None`` when nothing was sent."""
+    ``refresh_token`` is the rotated refresh token when the grant was already answered (the one sent is spent): after a
+    renewal keep it in the session (``WebSession.keep_rotated_refresh_token``) and renew again later; after a sign-in
+    revoke it and start again. ``None`` when nothing was sent. The other tokens of the answer are not verified, so
+    the error does not carry them."""
 
-    def __init__(self, detail: str, tokens: Tokens | None = None) -> None:
+    def __init__(self, detail: str, refresh_token: RotatedRefreshToken | None = None) -> None:
         super().__init__(f"the issuer's keys could not be fetched: {detail}")
-        self.tokens = tokens
+        self.refresh_token = refresh_token
 
 
 class AccessTokenError(MoonitoringAuthError):

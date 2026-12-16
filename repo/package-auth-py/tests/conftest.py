@@ -59,10 +59,13 @@ class Fake:
     # A case of ``act_as_cases``: the token and ``active_organization`` of the Log in as answer.
     act_as_case: dict[str, Any] | None = None
     jwks_down: bool = False
-    # The keys endpoint (testdata/key-cache.json): ``ok``, ``ok_old``, ``503``, ``429``, ``401``, ``timeout`` or
-    # ``unreachable``; and the key the tokens are signed with, ``issuer-key`` or ``new-key``.
+    # The keys endpoint (testdata/key-cache.json): ``ok``, ``ok_old``, ``ok_new``, ``503``, ``429``, ``401``,
+    # ``timeout`` or ``unreachable``; and the key the tokens are signed with, ``issuer-key`` or ``new-key``.
     keys_endpoint: str = "ok_old"
     keys_calls: int = 0
+    # The read timeout of every call to the keys endpoint, and how long it takes to answer.
+    keys_timeouts: list[float | None] = dataclasses.field(default_factory=list)
+    keys_delay: float = 0.0
     token_key: str = "issuer-key"
     refuse_switch: bool = False
     retry_after: str | None = None
@@ -144,6 +147,9 @@ class Fake:
 
     def keys(self, request: httpx.Request) -> httpx.Response:
         self.keys_calls += 1
+        self.keys_timeouts.append(request.extensions.get("timeout", {}).get("read"))
+        if self.keys_delay:
+            time.sleep(self.keys_delay)
         mode = "503" if self.jwks_down else self.keys_endpoint
         if mode == "timeout":
             raise httpx.ReadTimeout("the keys endpoint did not answer", request=request)
@@ -153,7 +159,8 @@ class Fake:
             return httpx.Response(401, json={"error": "invalid_client"})
         if mode in {"503", "429"}:
             return httpx.Response(int(mode), headers={"retry-after": "5"})
-        return httpx.Response(200, json={"keys": [ISSUER_JWK, NEW_JWK] if mode == "ok" else [ISSUER_JWK]})
+        published = {"ok": [ISSUER_JWK, NEW_JWK], "ok_new": [NEW_JWK]}.get(mode, [ISSUER_JWK])
+        return httpx.Response(200, json={"keys": published})
 
     def signer(self) -> tuple[str, str]:
         """The key the tokens are signed with, and its ``kid``."""

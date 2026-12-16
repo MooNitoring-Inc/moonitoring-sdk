@@ -131,7 +131,7 @@ def test_the_keys_failing_is_not_a_refused_token(fake: Fake) -> None:
     fake.access_token_case, fake.jwks_down = CASES[0], True
     with pytest.raises(KeysUnavailableError) as refused:
         signed_in(fake, client)
-    assert isinstance(refused.value.__cause__, StatusError) and refused.value.tokens is None
+    assert isinstance(refused.value.__cause__, StatusError) and refused.value.refresh_token is None
     assert fake.token_calls == 0
 
 

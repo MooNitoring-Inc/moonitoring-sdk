@@ -35,7 +35,8 @@ from .errors import (
     StatusError,
     UnreachableError,
 )
-from .id_token import Expected, JwksCache
+from .id_token import Expected
+from .keys import CACHED_FETCH_TIMEOUT, JwksCache
 from .metadata import ProviderMetadata
 from .refusals import refusal_of
 from .secret import Secret
@@ -58,6 +59,7 @@ class Request:
     url: str
     headers: dict[str, str]
     form: dict[str, str] | None = None
+    timeout: float | None = None
 
     def __repr__(self) -> str:
         return f"Request({self.endpoint!r})"
@@ -75,8 +77,9 @@ def check_config(config: ClientConfig) -> None:
     for name, _ in config.headers:
         refuse_reserved_header(name)
     check_act_as_endpoint(config)
-    if not 0 <= config.keys_max_age < float("inf"):
-        raise ConfigurationError("keys_max_age must be a number of seconds, zero or more")
+    for name, seconds in (("keys_max_age", config.keys_max_age), ("keys_max_stale", config.keys_max_stale)):
+        if not 0 <= seconds < float("inf"):
+            raise ConfigurationError(f"{name} must be a number of seconds, zero or more")
 
 
 def given_metadata(config: ClientConfig, document: object) -> ProviderMetadata:
@@ -127,7 +130,7 @@ class Core:
         check_config(config)
         self.config = config
         self.metadata = metadata
-        self.keys = JwksCache(config.keys_max_age)
+        self.keys = JwksCache(config.keys_max_age, config.keys_max_stale)
 
     def authorization_request(self, options: AuthorizationOptions) -> AuthorizationRequest:
         session = options.act_as_session
@@ -185,9 +188,12 @@ class Core:
         return Request("userinfo", "GET", self.metadata.userinfo_endpoint, headers)
 
     def jwks(self) -> Request:
+        """The fetch of the keys; while keys are cached it waits at most :data:`CACHED_FETCH_TIMEOUT` seconds, so an
+        outage costs little."""
         if self.metadata.jwks_uri is None:
             raise IdTokenError(IdTokenReason.UNKNOWN_KEY)
-        return Request("jwks", "GET", self.metadata.jwks_uri, base_headers(self.config))
+        timeout = min(CACHED_FETCH_TIMEOUT, self.config.timeout) if self.keys.has_keys else None
+        return Request("jwks", "GET", self.metadata.jwks_uri, base_headers(self.config), timeout=timeout)
 
     def expected(self, nonce: Secret | None) -> Expected:
         return Expected(
