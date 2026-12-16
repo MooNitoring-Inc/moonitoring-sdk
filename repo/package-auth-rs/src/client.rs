@@ -4,7 +4,7 @@ use std::time::SystemTime;
 
 use url::Url;
 
-use crate::access_token::{self, Refused, is_jwt};
+use crate::access_token::{self, Path, Refused, is_jwt};
 use crate::act_as::{self, is_uuid};
 use crate::authorization::{self, chosen_redirect, chosen_scopes};
 use crate::discovery::safe_endpoint;
@@ -213,6 +213,7 @@ impl Client {
         let verified = access_token::verify(
             tokens.access_token(),
             tokens.active_organization(),
+            Path::Person,
             &self.expected(None),
             &self.keys,
             &self.http,

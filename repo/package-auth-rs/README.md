@@ -68,7 +68,10 @@ A plain `refresh` keeps the Organization of the chain. `WebSession` keeps it too
 address then has no `scope` and no `nonce`, and the answer no ID token. The access token is verified instead (the
 issuer's key, an Organization token for this app, `org` equal to the answer's Organization, both absent for a person
 who has none) and gives `tokens.subject()`; `WebSession::from_sign_in` takes the person from it. One that is not
-valid is refused with `Error::InvalidAccessToken`; an opaque token of another issuer is left unread.
+valid is refused with `Error::InvalidAccessToken`, and so is one that carries `act` or `sid` (whatever their value),
+which only a Log in as token has; a token that is not three non-empty parts is left unread. A renewal checks the new
+token the same way, and `WebSession::refreshed` refuses one that names nobody when the person came from the access
+token.
 
 **The app's own data** goes in the sealed session with the tokens, and stays through every renewal:
 `session.with_app_data(&my_data)?` and `session.app_data::<MyData>()`, for anything that serializes, such as the id of
@@ -144,7 +147,7 @@ address of its own** gives the metadata instead of discovering it:
 ## A development issuer in Docker
 
 **Plain `http` is accepted only to this computer** (`127.0.0.1`, `[::1]`, `localhost`), issuer and endpoints alike,
-so a token never crosses a network in clear. To reach a development issuer in Docker or on another machine, run a
+so a token never crosses a network in clear. To reach a development issuer in Docker **on the same computer**, run a
 relay that listens on `127.0.0.1` where the app runs and forwards to it, such as socat in the network namespace of
 the app's container:
 
@@ -157,7 +160,8 @@ app:
 ```
 
 The issuer is then `http://127.0.0.1:8100`, which must be the `iss` the development issuer writes. Its discovery
-document must name endpoints on the loopback too, or give the metadata yourself with `Client::with_metadata`.
+document must name endpoints on the loopback too, or give the metadata yourself with `Client::with_metadata`. **The
+relay is for one machine only**: an issuer on another machine needs `https` (TLS), never a relay over a network.
 
 ## Public API
 

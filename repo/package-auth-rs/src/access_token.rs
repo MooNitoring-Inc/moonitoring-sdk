@@ -1,45 +1,32 @@
 //! The access token of a person, read when the sign-in has no ID token: an app that asks for Organization access
 //! only, or a Log in as session. The token is verified before anything in it is believed.
 
-use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use crate::http::Http;
 use crate::id_token::{Expected, accepted_algorithm, read_header};
 use crate::jwks::JwksCache;
-use crate::{Audience, Error, IdTokenError, Secret};
+use crate::{Error, IdTokenError, Secret};
 
 /// The audience of a person's Organization token.
 const ORGANIZATION_AUDIENCE: &str = "organization";
-
-/// `act` of the token: who acts.
-#[derive(Deserialize)]
-struct Actor {
-    sub: String,
-}
-
-/// What a person's Organization token says.
-#[derive(Deserialize)]
-struct Claims {
-    sub: String,
-    exp: u64,
-    #[serde(default)]
-    aud: Option<Audience>,
-    #[serde(default)]
-    org: Option<String>,
-    #[serde(default)]
-    sid: Option<String>,
-    #[serde(default)]
-    client_id: Option<String>,
-    #[serde(default)]
-    act: Option<Actor>,
-}
 
 /// A verified Organization token.
 pub(crate) struct Verified {
     pub(crate) subject: String,
     pub(crate) expires_at: u64,
-    pub(crate) session: Option<String>,
+    /// The member of staff acting, on the Log in as path.
     pub(crate) actor: Option<String>,
+}
+
+/// Which token is read: a person's own, or the token of the Log in as session launched.
+#[derive(Clone, Copy)]
+pub(crate) enum Path<'a> {
+    /// A person's sign-in, refresh or switch without an ID token: `act` and `sid` are refused, since `access` writes
+    /// them only in the token of a Log in as session.
+    Person,
+    /// The Log in as session `session`: `sid` is it and `act` names a member of staff.
+    ActAs(&'a str),
 }
 
 /// Why a token was not believed.
@@ -60,10 +47,12 @@ pub(crate) fn is_jwt(token: &str) -> bool {
 
 /// Verifies a person's Organization token: the issuer's signature (with the algorithms of ID tokens), `iss`, `exp`
 /// and `nbf`, `aud` exactly `organization`, `client_id` this app, a person in `sub`, and `org` equal to the answer's
-/// `active_organization`, both absent for a person who has none.
+/// `active_organization`, both absent for a person who has none. A member is present when its name is in the token,
+/// whatever its value: `"org": null` is not an absent `org`. Then the members of the `path`.
 pub(crate) async fn verify(
     token: &Secret,
     active_organization: Option<&str>,
+    path: Path<'_>,
     expected: &Expected<'_>,
     keys: &JwksCache,
     http: &Http,
@@ -81,29 +70,56 @@ pub(crate) async fn verify(
     validation.set_required_spec_claims(&["exp", "iss", "sub"]);
     validation.validate_nbf = true;
     validation.leeway = expected.clock_skew.as_secs();
-    let claims = jsonwebtoken::decode::<Claims>(token.expose(), &key, &validation)
+    let claims = jsonwebtoken::decode::<Map<String, Value>>(token.expose(), &key, &validation)
         .map_err(|_| Refused::Invalid)?
         .claims;
-    let organization_token = match &claims.aud {
-        Some(Audience::One(audience)) => audience == ORGANIZATION_AUDIENCE,
-        Some(Audience::Many(audiences)) => audiences == &[ORGANIZATION_AUDIENCE],
-        None => false,
+    read(&claims, active_organization, path, expected.client_id).ok_or(Refused::Invalid)
+}
+
+/// The members of verified claims, by the rules of [`verify`]; `None` when one breaks them.
+fn read(
+    claims: &Map<String, Value>,
+    active_organization: Option<&str>,
+    path: Path<'_>,
+    client_id: &str,
+) -> Option<Verified> {
+    let text = |name: &str| claims.get(name).and_then(Value::as_str);
+    let subject = text("sub").filter(|subject| !subject.is_empty())?;
+    let expires_at = claims.get("exp").and_then(Value::as_u64)?;
+    let organization_token = match claims.get("aud") {
+        Some(Value::String(audience)) => audience == ORGANIZATION_AUDIENCE,
+        Some(Value::Array(audiences)) => {
+            audiences.len() == 1 && audiences[0].as_str() == Some(ORGANIZATION_AUDIENCE)
+        }
+        _ => false,
     };
-    if !organization_token
-        || claims.org.as_deref() != active_organization
-        || claims.client_id.as_deref() != Some(expected.client_id)
-        || claims.sub.is_empty()
-    {
-        return Err(Refused::Invalid);
+    let organization_matches = match (claims.get("org"), active_organization) {
+        (None, None) => true,
+        (Some(Value::String(organization)), Some(active)) => organization == active,
+        _ => false,
+    };
+    if !organization_token || !organization_matches || text("client_id") != Some(client_id) {
+        return None;
     }
-    Ok(Verified {
-        subject: claims.sub,
-        expires_at: claims.exp,
-        session: claims.sid,
-        actor: claims
-            .act
-            .map(|act| act.sub)
-            .filter(|actor| !actor.is_empty()),
+    let actor = match path {
+        Path::Person if claims.contains_key("act") || claims.contains_key("sid") => return None,
+        Path::Person => None,
+        Path::ActAs(session) => {
+            let actor = claims
+                .get("act")
+                .and_then(|act| act.get("sub"))
+                .and_then(Value::as_str)
+                .filter(|actor| !actor.is_empty())?;
+            if text("sid") != Some(session) {
+                return None;
+            }
+            Some(actor.to_string())
+        }
+    };
+    Some(Verified {
+        subject: subject.to_string(),
+        expires_at,
+        actor,
     })
 }
 

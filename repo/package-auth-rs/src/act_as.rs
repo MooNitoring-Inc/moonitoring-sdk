@@ -3,7 +3,7 @@
 
 use serde::Deserialize;
 
-use crate::access_token::{self, Refused};
+use crate::access_token::{self, Path, Refused};
 use crate::http::Http;
 use crate::id_token::Expected;
 use crate::jwks::JwksCache;
@@ -77,21 +77,27 @@ pub(crate) async fn verify(
     keys: &JwksCache,
     http: &Http,
 ) -> Result<ActAs, Error> {
-    let verified =
-        match access_token::verify(token, active_organization, expected, keys, http).await {
-            Ok(verified) => verified,
-            Err(Refused::Invalid) => return Err(ActAsError::InvalidToken.into()),
-            Err(Refused::Unavailable(error)) => return Err(error),
-        };
-    match (verified.session.as_deref(), verified.actor) {
-        (Some(sid), Some(actor)) if sid == session => Ok(ActAs {
-            session: session.to_string(),
-            subject: verified.subject,
-            actor,
-            ends_at: verified.expires_at,
-        }),
-        _ => Err(ActAsError::InvalidToken.into()),
-    }
+    let verified = match access_token::verify(
+        token,
+        active_organization,
+        Path::ActAs(session),
+        expected,
+        keys,
+        http,
+    )
+    .await
+    {
+        Ok(verified) => verified,
+        Err(Refused::Invalid) => return Err(ActAsError::InvalidToken.into()),
+        Err(Refused::Unavailable(error)) => return Err(error),
+    };
+    let actor = verified.actor.ok_or(ActAsError::InvalidToken)?;
+    Ok(ActAs {
+        session: session.to_string(),
+        subject: verified.subject,
+        actor,
+        ends_at: verified.expires_at,
+    })
 }
 
 #[cfg(test)]

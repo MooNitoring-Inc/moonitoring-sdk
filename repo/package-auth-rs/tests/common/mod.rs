@@ -116,6 +116,8 @@ pub struct Knobs {
     /// A person's code and refreshes are answered with this access token and `active_organization`, and no ID
     /// token, as for an app that asks for Organization access only.
     pub access_token: Option<(String, Option<String>)>,
+    /// The code of a Log in as session is answered with this token and `active_organization`.
+    pub act_as_token: Option<(String, Option<String>)>,
     /// The `scope` of the last authorization request, when it had one.
     pub scope_seen: Option<Option<String>>,
 }
@@ -143,6 +145,7 @@ impl Default for Knobs {
             act_as: ActAsMode::Good,
             answer_person_with_act_as: false,
             access_token: None,
+            act_as_token: None,
             scope_seen: None,
         }
     }
@@ -437,6 +440,16 @@ async fn token(
 /// The answer to the code of a Log in as session: the person's token naming the member of staff in `act` and the
 /// session in `sid`, `act_as`, no refresh token and no ID token.
 fn act_as_answer(fake: &Fake, session: &str) -> Response {
+    if let Some((access_token, active_organization)) = fake.knobs().act_as_token.clone() {
+        let mut answer = json!({
+            "access_token": access_token, "token_type": "Bearer", "expires_in": 1800,
+            "act_as": { "session": session, "ends_at": "2026-12-16T18:42:00Z" },
+        });
+        if let Some(organization) = active_organization {
+            answer["active_organization"] = organization.into();
+        }
+        return Json(answer).into_response();
+    }
     let mode = fake.knobs().act_as;
     let now = now();
     let mut claims = json!({
@@ -595,6 +608,8 @@ pub fn access_token_case(fake: &Fake, case: &Value) -> (String, Option<String>) 
         .map(|(name, value)| {
             let value = match value.as_str() {
                 Some("$issuer") => Value::from(fake.issuer.clone()),
+                Some("$session") => Value::from(SESSION),
+                Some("$null") => Value::Null,
                 Some("$client_id") => Value::from(CLIENT_ID),
                 Some("$now") => Value::from(now),
                 Some(text) if text.starts_with("$now+") => {

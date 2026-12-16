@@ -37,6 +37,9 @@ pub(super) struct SealedSession {
     act_as: Option<SealedActAs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     app_data: Option<Value>,
+    /// The person came from the access token, so every renewal must name them again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    subject_from_access_token: bool,
 }
 
 impl Drop for SealedSession {
@@ -60,6 +63,7 @@ pub struct WebSession {
     active_organization: Option<String>,
     act_as: Option<ActAs>,
     app_data: Option<Value>,
+    subject_from_access_token: bool,
 }
 
 impl WebSession {
@@ -93,21 +97,27 @@ impl WebSession {
             active_organization: tokens.active_organization().map(str::to_string),
             act_as: tokens.act_as().cloned(),
             app_data: None,
+            subject_from_access_token: claims.is_none() && tokens.act_as().is_none(),
         })
     }
 
     /// The same person with the tokens of a refresh or of a switch of Organization: the new refresh token when the
     /// issuer rotated it, else the one kept, and the Organization the new tokens act in. A refresh whose ID token
-    /// names another person (ID token or access token) is refused, and so is any for a Log in as session, which is
-    /// never renewed. The app's data stays.
+    /// names another person (ID token or access token) is refused, and so is one that names nobody when the
+    /// session's person came from the access token, and any for a Log in as session, which is never renewed. The
+    /// app's data stays.
     pub fn refreshed(&self, tokens: &Tokens) -> Result<Self, Error> {
         if self.act_as.is_some() {
             return Err(ActAsError::Ended.into());
         }
-        if let Some(subject) = tokens.subject()
-            && subject != self.subject
-        {
-            return Err(IdTokenError::SubjectMismatch.into());
+        match tokens.subject() {
+            Some(subject) if subject != self.subject => {
+                return Err(IdTokenError::SubjectMismatch.into());
+            }
+            None if self.subject_from_access_token => {
+                return Err(IdTokenError::SubjectMismatch.into());
+            }
+            _ => {}
         }
         Ok(Self {
             access_token: tokens.access_token().clone(),
@@ -224,6 +234,7 @@ impl WebSession {
                 ends_at: act_as.ends_at(),
             }),
             app_data: self.app_data.clone(),
+            subject_from_access_token: self.subject_from_access_token,
         }
     }
 
@@ -245,6 +256,7 @@ impl WebSession {
                 )
             }),
             app_data: sealed.app_data.clone(),
+            subject_from_access_token: sealed.subject_from_access_token,
         }
     }
 }
