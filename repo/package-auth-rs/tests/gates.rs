@@ -75,7 +75,7 @@ fn document(fake: &Fake, issuer: &str) -> String {
         "issuer": issuer,
         "authorization_endpoint": format!("{}/authorize", fake.issuer),
         "token_endpoint": format!("{}/token", fake.issuer),
-        "jwks_uri": format!("{}/jwks", fake.issuer),
+        "jwks_uri": fake.keys_uri,
         "code_challenge_methods_supported": ["S256"],
         "id_token_signing_alg_values_supported": ["ES256"],
         "authorization_response_iss_parameter_supported": true,

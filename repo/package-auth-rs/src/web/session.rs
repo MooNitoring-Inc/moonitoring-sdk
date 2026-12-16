@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroize;
 
-use crate::{ActAs, ActAsError, Error, IdTokenError, Secret, TokenTypeHint, Tokens};
+use crate::{
+    ActAs, ActAsError, Error, IdTokenError, RotatedRefreshToken, Secret, TokenTypeHint, Tokens,
+};
 
 /// A Log in as session as sealed; its person is the session's subject.
 #[derive(Serialize, Deserialize)]
@@ -132,14 +134,11 @@ impl WebSession {
     }
 
     /// The same session after a renewal whose answer could not be verified because the issuer's keys could not be
-    /// fetched ([`Error::KeysUnavailable`] with its tokens): the new refresh token, since the one sent is spent, and
-    /// the access token marked to renew, so that the next request renews again and verifies. Seal it at once.
-    pub fn keep_rotated_refresh_token(&self, tokens: &Tokens) -> Self {
+    /// fetched ([`Error::KeysUnavailable`] with its refresh token): that refresh token, since the one sent is spent,
+    /// and the access token marked to renew, so that the next request renews again and verifies. Seal it at once.
+    pub fn keep_rotated_refresh_token(&self, rotated: &RotatedRefreshToken) -> Self {
         Self {
-            refresh_token: tokens
-                .refresh_token()
-                .cloned()
-                .or_else(|| self.refresh_token.clone()),
+            refresh_token: Some(rotated.secret().clone()),
             expires_at: Some(0),
             ..self.clone()
         }

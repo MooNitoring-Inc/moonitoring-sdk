@@ -59,7 +59,10 @@ pub(crate) async fn verify(
 ) -> Result<Verified, Refused> {
     let header = read_header(token.expose()).map_err(|_| Refused::Invalid)?;
     let alg = accepted_algorithm(&header.alg, expected.algorithms).map_err(|_| Refused::Invalid)?;
-    let key = match keys.key_for(http, header.kid.as_deref(), alg).await {
+    let key = match keys
+        .key_for(http, header.kid.as_deref(), alg, expected.lookup)
+        .await
+    {
         Ok(key) => key,
         Err(Error::IdToken(IdTokenError::UnknownKey)) => return Err(Refused::Invalid),
         Err(other) => return Err(Refused::Unavailable(other)),

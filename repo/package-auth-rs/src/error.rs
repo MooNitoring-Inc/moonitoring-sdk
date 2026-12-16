@@ -20,19 +20,18 @@ pub enum Error {
         /// What failed.
         detail: String,
     },
-    /// The issuer's keys could not be fetched, whatever the reason: unreachable, a timeout, a status (a `429`, a
-    /// `503`, a proxy's `401`) or an answer that is not a key set. When it happens after a grant was answered,
-    /// **`tokens` carries the new tokens**, already rotated by the issuer and not verified: keep at least their
-    /// refresh token, since the one sent is spent ([`WebSession::keep_rotated_refresh_token`] in a web session), and
-    /// renew again later. Before a grant it carries none, and nothing was sent.
-    ///
-    /// [`WebSession::keep_rotated_refresh_token`]: crate::WebSession
+    /// The issuer's keys could not be fetched, or do not hold the key of a grant's answer, whatever the reason:
+    /// unreachable, a timeout, a status (a `429`, a `503`, a proxy's `401`) or an answer that is not a key set. When it
+    /// happens after a grant was answered, **`refresh_token` carries the rotated refresh token, the only thing to
+    /// keep**: the one sent is spent. After a renewal keep it in the session
+    /// (`WebSession::keep_rotated_refresh_token`) and renew again later; after a sign-in revoke it and start again.
+    /// Before a grant it carries none, and nothing was sent.
     #[error("the issuer's keys could not be fetched: {detail}")]
     KeysUnavailable {
         /// What failed.
         detail: String,
-        /// The tokens of the grant whose answer could not be verified, when there was one.
-        tokens: Option<Box<crate::Tokens>>,
+        /// The refresh token of the grant whose answer could not be verified, already rotated, when there was one.
+        refresh_token: Option<RotatedRefreshToken>,
     },
     /// An endpoint answered with an unexpected status and no error code of the issuer.
     #[error("the {endpoint} endpoint answered with status {status}")]
@@ -345,4 +344,26 @@ pub enum ActAsError {
     /// The session has ended: it is never renewed.
     #[error("the Log in as session has ended")]
     Ended,
+}
+
+/// The refresh token a grant rotated before its answer could be verified ([`Error::KeysUnavailable`]). It is not a
+/// set of tokens: nothing in it is verified, and only the refresh token may be kept. Never shown by `Debug`.
+#[derive(Clone)]
+pub struct RotatedRefreshToken(crate::Secret);
+
+impl RotatedRefreshToken {
+    pub(crate) fn new(secret: crate::Secret) -> Self {
+        Self(secret)
+    }
+
+    /// The refresh token, to keep where the spent one was, or to revoke.
+    pub fn secret(&self) -> &crate::Secret {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for RotatedRefreshToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RotatedRefreshToken(redacted)")
+    }
 }

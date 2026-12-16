@@ -35,6 +35,7 @@ pub struct ClientConfig {
     header_source: Option<SharedSource>,
     act_as_endpoint: Option<String>,
     keys_max_age: Duration,
+    keys_max_stale: Duration,
 }
 
 /// The application's [`HeaderSource`], shared by every call.
@@ -65,6 +66,7 @@ impl ClientConfig {
             header_source: None,
             act_as_endpoint: None,
             keys_max_age: Duration::from_secs(10 * 60),
+            keys_max_stale: Duration::from_secs(24 * 60 * 60),
         }
     }
 
@@ -147,6 +149,14 @@ impl ClientConfig {
         self
     }
 
+    /// How old the issuer's keys may be when the issuer cannot be reached, for a token the application holds
+    /// ([`Client::verify_id_token`](crate::Client::verify_id_token)). A day unless set. The answers of a grant are
+    /// verified with the keys held, whatever their age.
+    pub fn keys_max_stale(mut self, max_stale: Duration) -> Self {
+        self.keys_max_stale = max_stale;
+        self
+    }
+
     /// The client id.
     pub fn client_id(&self) -> &str {
         &self.client_id
@@ -187,6 +197,10 @@ impl ClientConfig {
 
     pub(crate) fn keys_age(&self) -> Duration {
         self.keys_max_age
+    }
+
+    pub(crate) fn keys_staleness(&self) -> Duration {
+        self.keys_max_stale
     }
 
     pub(crate) fn act_as_address(&self) -> Option<&str> {

@@ -148,15 +148,23 @@ address of its own** gives the metadata instead of discovering it:
 
 **The issuer's keys are fetched before a grant, never only after it.** Before a code exchange, a refresh or a switch,
 the client fetches the keys when it has none or they are older than `ClientConfig::keys_max_age` (ten minutes). If
-that fetch fails, it keeps **the last good keys**; with none at all it stops there, before the grant, so the refresh
-token is not spent. While verifying, a key it holds is used whatever its age; an unknown key is fetched again at most
-every 30 seconds.
+that fetch fails, it keeps **the last good keys** and pauses further fetches (30 seconds, doubling up to ten minutes),
+so an outage costs no waiting; with no keys at all it stops there, before the grant, so the refresh token is not
+spent. Only one fetch runs at a time, and one while keys are held gives up after two seconds.
+
+**The answer of a grant** is verified with a key the client holds, whatever its age; a key it does not hold is fetched
+once more at once. **A token the application holds** (`verify_id_token`) is verified with held keys at most
+`ClientConfig::keys_max_stale` old (a day), and an unknown key in it is fetched again at most every 30 seconds.
 
 **Every failed fetch is `Error::KeysUnavailable`**: unreachable, a timeout, a `429`, a `503`, a proxy's `401` (never
-read as the app's own `invalid_client`). When it happens after a grant was answered, the error **carries the new
-tokens** (`tokens`), already rotated and not verified. **Keep at least their refresh token**, since the one sent is
-spent: a web session does it with `session.keep_rotated_refresh_token(&tokens)`, which also marks the access token to
-renew, so the next request renews again and verifies.
+read as the app's own `invalid_client`), or a grant's answer signed by a key the issuer does not publish. When it
+happens after a grant was answered, the error carries **only the rotated refresh token** (`refresh_token`, a
+`RotatedRefreshToken`), since the one sent is spent. **Keep only that refresh token:**
+
+- after a renewal or a switch, in the session: `session.keep_rotated_refresh_token(&rotated)`, which also marks the
+  access token to renew, so the next request renews again and verifies; answer this request `503`;
+- after a sign-in, nobody is signed in: revoke it (`client.revoke(rotated.secret(), TokenTypeHint::RefreshToken)`)
+  and ask the person to sign in again.
 
 ## A development issuer in Docker
 
@@ -181,7 +189,7 @@ relay is for one machine only**: an issuer on another machine needs `https` (TLS
 
 | | |
 | --- | --- |
-| `ClientConfig` | `new(client_id)`, `client_secret`, `redirect_uri`, `scopes` (`openid profile email`), `environment` (`Production`), `issuer`, `timeout`, `clock_skew`, `header`, `header_source`, `act_as_endpoint`, `keys_max_age` |
+| `ClientConfig` | `new(client_id)`, `client_secret`, `redirect_uri`, `scopes` (`openid profile email`), `environment` (`Production`), `issuer`, `timeout`, `clock_skew`, `header`, `header_source`, `act_as_endpoint`, `keys_max_age`, `keys_max_stale` |
 | `Client` | `discover(config)`, `with_metadata(config, metadata)`, `authorization_request(options)`, `finish_sign_in(pending, callback)`, `refresh(token)`, `refresh_with(token, params)`, `switch_organization(token, organization_id)`, `revoke(token, hint)`, `userinfo(token)`, `userinfo_of(token, subject)`, `verify_id_token(token, nonce)`, `metadata()` |
 | `AuthorizationOptions` | `redirect_uri`, `scopes`, `prompt`, `login_hint`, `param`, `act_as` |
 | `AuthorizationRequest`, `PendingAuthorization` | the address for the browser, and what the callback needs (`restore` rebuilds it, `for_act_as` marks a Log in as sign-in) |
@@ -191,7 +199,7 @@ relay is for one machine only**: an issuer on another machine needs `https` (TLS
 | `HeaderSource`, `HeaderFuture` | headers made before every call |
 | `native`: `NativeSignIn`, `Client::sign_in_with_browser`, `LoopbackListener`, `Browser`, `SystemBrowser` | the native flow (RFC 8252) |
 | `web`: `CookieSealer`, `WebSession`, `safe_return_to` | the web flow; `WebSession::active_organization`, `act_as`, `has_ended`, `revocation`, `with_app_data`, `app_data`, `keep_rotated_refresh_token` |
-| `Error`, `OAuthError`, `OAuthErrorKind`, `CallbackError`, `IdTokenError`, `ActAsError` | why something was refused |
+| `Error`, `OAuthError`, `OAuthErrorKind`, `CallbackError`, `IdTokenError`, `ActAsError`, `RotatedRefreshToken` | why something was refused |
 
 **What is refused**: a wrong or missing `state` (compared in constant time), a repeated parameter, an `iss` of another
 issuer or a missing one when the issuer announces it (RFC 9207), an ID token with another `nonce` or none, another

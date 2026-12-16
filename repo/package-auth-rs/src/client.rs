@@ -10,12 +10,12 @@ use crate::authorization::{self, chosen_redirect, chosen_scopes};
 use crate::discovery::safe_endpoint;
 use crate::http::{self, Auth, Http};
 use crate::id_token::{self, Expected};
-use crate::jwks::JwksCache;
+use crate::jwks::{JwksCache, Lookup};
 use crate::tokens::TokenResponse;
 use crate::{
     ActAsError, AuthorizationOptions, AuthorizationRequest, CallbackParams, ClientConfig, Error,
-    IdTokenClaims, IdTokenError, Issuer, PendingAuthorization, ProviderMetadata, Secret, Tokens,
-    UserInfo, callback,
+    IdTokenClaims, IdTokenError, Issuer, PendingAuthorization, ProviderMetadata,
+    RotatedRefreshToken, Secret, Tokens, UserInfo, callback,
 };
 
 /// Which kind of token is revoked (RFC 7009, section 2.1).
@@ -106,7 +106,11 @@ impl Client {
                 Some(url)
             }
         };
-        let keys = JwksCache::new(metadata.jwks_uri().cloned(), config.keys_age());
+        let keys = JwksCache::new(
+            metadata.jwks_uri().cloned(),
+            config.keys_age(),
+            config.http_timeout(),
+        );
         Ok(Self {
             config,
             metadata,
@@ -367,7 +371,13 @@ impl Client {
         nonce: Option<&Secret>,
     ) -> Result<IdTokenClaims, Error> {
         self.keys.prepare(&self.http).await?;
-        self.verify(id_token, nonce).await
+        let expected = Expected {
+            lookup: Lookup::Held {
+                max_stale: self.config.keys_staleness(),
+            },
+            ..self.expected(nonce)
+        };
+        id_token::verify(id_token, &expected, &self.keys, &self.http).await
     }
 
     async fn verify(
@@ -385,6 +395,7 @@ impl Client {
             nonce,
             algorithms: self.metadata.id_token_signing_alg_values_supported(),
             clock_skew: self.config.skew(),
+            lookup: Lookup::Grant,
         }
     }
 
@@ -420,16 +431,19 @@ impl Client {
     }
 }
 
-/// A key fetch that failed after a grant was answered carries that answer's tokens: they are already rotated, and the
-/// application must keep at least their refresh token.
+/// A key fetch that failed after a grant was answered carries that answer's refresh token, already rotated: the only
+/// thing the application must keep.
 fn with_tokens(error: Error, tokens: Tokens) -> Error {
     match error {
         Error::KeysUnavailable {
             detail,
-            tokens: None,
+            refresh_token: None,
         } => Error::KeysUnavailable {
             detail,
-            tokens: Some(Box::new(tokens)),
+            refresh_token: tokens
+                .refresh_token()
+                .cloned()
+                .map(RotatedRefreshToken::new),
         },
         other => other,
     }

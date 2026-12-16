@@ -26,6 +26,8 @@ pub(crate) struct Expected<'a> {
     /// The algorithms the issuer announces.
     pub(crate) algorithms: &'a [String],
     pub(crate) clock_skew: Duration,
+    /// Whether the token is the answer of a grant or one the application holds.
+    pub(crate) lookup: crate::jwks::Lookup,
 }
 
 /// The header's `alg`, read before anything else, so that an algorithm this client refuses is named in the error.
@@ -45,7 +47,9 @@ pub(crate) async fn verify(
 ) -> Result<IdTokenClaims, Error> {
     let header = read_header(token.expose())?;
     let alg = accepted_algorithm(&header.alg, expected.algorithms)?;
-    let key = keys.key_for(http, header.kid.as_deref(), alg).await?;
+    let key = keys
+        .key_for(http, header.kid.as_deref(), alg, expected.lookup)
+        .await?;
 
     let mut validation = Validation::new(alg);
     validation.set_issuer(&[expected.issuer]);

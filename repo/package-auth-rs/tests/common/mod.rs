@@ -30,8 +30,8 @@ pub const OTHER_ORGANIZATION: &str = "0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d";
 pub const SESSION: &str = "1b4e28ba-2fa1-41d2-883f-0016d3cca427";
 pub const STAFF: &str = "staff-7";
 
-const ISSUER_KEY: &str = include_str!("../../../../testdata/issuer-es256.pem");
-const OTHER_KEY: &str = include_str!("../../../../testdata/other-es256.pem");
+pub const ISSUER_KEY: &str = include_str!("../../../../testdata/issuer-es256.pem");
+pub const OTHER_KEY: &str = include_str!("../../../../testdata/other-es256.pem");
 const ISSUER_JWK: &str = include_str!("../../../../testdata/issuer-es256.jwk.json");
 const OTHER_JWK: &str = include_str!("../../../../testdata/other-es256.jwk.json");
 
@@ -48,6 +48,10 @@ pub enum KeysMode {
     Status401,
     /// No answer within the client's timeout.
     Timeout,
+    /// Only `new-key`: the issuer's key was removed.
+    OkNew,
+    /// Every connection closed at once.
+    Unreachable,
 }
 
 /// How the ID token is made, to test each refusal.
@@ -137,8 +141,6 @@ pub struct Knobs {
     /// How the keys endpoint answers, and how many times it was called.
     pub keys: KeysMode,
     pub keys_calls: u32,
-    /// The discovery document names a keys endpoint nobody listens on.
-    pub keys_unreachable: bool,
     /// How many grants reached the token endpoint.
     pub grants: u32,
     /// ID tokens are signed with `new-key` (`testdata/other-es256.pem`).
@@ -173,7 +175,6 @@ impl Default for Knobs {
             act_as_token: None,
             keys: KeysMode::OkOld,
             keys_calls: 0,
-            keys_unreachable: false,
             grants: 0,
             sign_with_new_key: false,
             scope_seen: None,
@@ -183,6 +184,8 @@ impl Default for Knobs {
 
 pub struct Fake {
     pub issuer: String,
+    /// The keys endpoint, served apart so that a connection can be closed without an answer.
+    pub keys_uri: String,
     pub knobs: Mutex<Knobs>,
 }
 
@@ -191,9 +194,24 @@ impl Fake {
     pub async fn start() -> Arc<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let issuer = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let keys = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let keys_uri = format!(
+            "http://127.0.0.1:{}/jwks",
+            keys.local_addr().unwrap().port()
+        );
         let fake = Arc::new(Self {
             issuer,
+            keys_uri,
             knobs: Mutex::new(Knobs::default()),
+        });
+        let keys_fake = Arc::clone(&fake);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = keys.accept().await else {
+                    return;
+                };
+                tokio::spawn(serve_keys(Arc::clone(&keys_fake), stream));
+            }
         });
         let app = Router::new()
             .route("/.well-known/openid-configuration", get(openid_document))
@@ -201,7 +219,6 @@ impl Fake {
                 "/.well-known/oauth-authorization-server",
                 get(oauth_document),
             )
-            .route("/jwks", get(jwks))
             .route("/token", post(token))
             .route("/userinfo", get(userinfo))
             .route("/revoke", post(revoke))
@@ -306,12 +323,7 @@ fn metadata(fake: &Fake) -> Value {
         "token_endpoint": format!("{base}/token"),
         "userinfo_endpoint": format!("{base}/userinfo"),
         "revocation_endpoint": format!("{base}/revoke"),
-        "jwks_uri": if knobs.keys_unreachable {
-            // A port of this computer nobody listens on: the connection is refused.
-            "http://127.0.0.1:9/jwks".to_string()
-        } else {
-            format!("{base}/jwks")
-        },
+        "jwks_uri": fake.keys_uri,
         "code_challenge_methods_supported": ["S256"],
         "id_token_signing_alg_values_supported": ["ES256"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
@@ -336,30 +348,53 @@ async fn oauth_document(State(fake): State<Arc<Fake>>) -> Response {
     Json(metadata(&fake)).into_response()
 }
 
-async fn jwks(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> Response {
-    gate(&fake, "jwks", &headers);
+/// One connection to the keys endpoint, answered as the knobs say: counted, its `x-gate` recorded, then a key set,
+/// a status, no answer at all, or a connection closed at once.
+async fn serve_keys(fake: Arc<Fake>, mut stream: tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     fake.knobs().keys_calls += 1;
     let mode = fake.knobs().keys;
+    if mode == KeysMode::Unreachable {
+        return;
+    }
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 1024];
+    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        match stream.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => request.extend_from_slice(&buffer[..read]),
+        }
+    }
+    let text = String::from_utf8_lossy(&request);
+    let gate_value = text
+        .lines()
+        .find_map(|line| line.strip_prefix("x-gate: ").map(str::to_string));
+    fake.knobs().gates.push(("jwks".to_string(), gate_value));
     let issuer: Value = serde_json::from_str(ISSUER_JWK).unwrap();
     let mut new: Value = serde_json::from_str(OTHER_JWK).unwrap();
     new["kid"] = "new-key".into();
-    match mode {
-        KeysMode::Ok => Json(json!({ "keys": [issuer, new] })).into_response(),
-        KeysMode::OkOld => Json(json!({ "keys": [issuer] })).into_response(),
-        KeysMode::Status503 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        KeysMode::Status429 => {
-            (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "7")]).into_response()
-        }
+    let (status, body) = match mode {
+        KeysMode::Ok => ("200 OK", json!({ "keys": [issuer, new] }).to_string()),
+        KeysMode::OkOld => ("200 OK", json!({ "keys": [issuer] }).to_string()),
+        KeysMode::OkNew => ("200 OK", json!({ "keys": [new] }).to_string()),
+        KeysMode::Status503 => ("503 Service Unavailable", String::new()),
+        KeysMode::Status429 => ("429 Too Many Requests", String::new()),
         KeysMode::Status401 => (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "invalid_client" })),
-        )
-            .into_response(),
+            "401 Unauthorized",
+            json!({ "error": "invalid_client" }).to_string(),
+        ),
         KeysMode::Timeout => {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            Json(json!({ "keys": [issuer] })).into_response()
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            return;
         }
-    }
+        KeysMode::Unreachable => return,
+    };
+    let answer = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(answer.as_bytes()).await;
+    let _ = stream.shutdown().await;
 }
 
 fn oauth_error(error: &str) -> Response {
@@ -378,7 +413,7 @@ fn not_admitted(refusal: &str, reason: Option<&str>) -> Response {
     (StatusCode::FORBIDDEN, Json(body)).into_response()
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()

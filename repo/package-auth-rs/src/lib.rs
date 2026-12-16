@@ -79,7 +79,9 @@ pub use client::{Client, TokenTypeHint};
 pub use config::ClientConfig;
 pub use discovery::ProviderMetadata;
 pub use environment::{Environment, Issuer};
-pub use error::{ActAsError, CallbackError, Error, IdTokenError, OAuthError, OAuthErrorKind};
+pub use error::{
+    ActAsError, CallbackError, Error, IdTokenError, OAuthError, OAuthErrorKind, RotatedRefreshToken,
+};
 pub use headers::{HeaderFuture, HeaderSource};
 #[cfg(feature = "native")]
 pub use native::{Browser, LoopbackListener, NativeSignIn, SystemBrowser};
