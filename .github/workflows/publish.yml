@@ -4,6 +4,7 @@ name: Publish
 # trusted publishing: no registry token is stored anywhere. Nothing runs until the repository variable
 # PUBLISH_ENABLED is `true`, which is set once the names are reserved and the trusted publishers configured (README,
 # "Publishing"). Each job also waits for the approval of its protected environment.
+# Actions are pinned to a commit and npm to a version: a tag can be moved, and these jobs may publish.
 
 on:
   push:
@@ -32,7 +33,7 @@ jobs:
     outputs:
       package: ${{ steps.tag.outputs.package }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: The tag names a package and the version of its manifest, on a commit of main
@@ -69,9 +70,9 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: cargo test --all-features
-      - uses: rust-lang/crates-io-auth-action@v1
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       - run: cargo publish -p moonitoring-auth
         env:
@@ -87,8 +88,8 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv sync
       - run: uv run pytest -q
       - run: uv build --package moonitoring-auth --out-dir dist
@@ -104,9 +105,9 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
@@ -114,7 +115,7 @@ jobs:
       - run: pnpm test
       - run: pnpm build
       # Trusted publishing needs npm 11.5.1 or later; it signs the package's provenance by itself.
-      - run: npm install -g npm@11
+      - run: npm install -g --ignore-scripts npm@11.21.3
       # pnpm packs, so the `workspace:` range of @moonitoring/auth in the Nuxt module becomes its version; npm
       # publishes the tarball with trusted publishing. The core is published before the module that depends on it.
       - name: Pack with pnpm, publish with npm
